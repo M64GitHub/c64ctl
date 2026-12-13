@@ -66,6 +66,8 @@ $ c64 screen
 | `c64 screen` | print the text screen once |
 | `c64 type TEXT` | type into the keyboard buffer (`\n` = RETURN) |
 | `c64 stop` | press RUN/STOP |
+| `c64 asm FILE.asm` | assemble (64tass by default) and run; `--no-run`, `--reset` |
+| `c64 watch FILE.asm` | rebuild and run on every save |
 | `c64 run FILE.prg` / `load` / `crt` | upload and start a program or cartridge |
 | `c64 sid FILE.sid [SONG]` / `mod FILE.mod` | play music |
 | `c64 mount FILE.d64 [a\|b]` / `unmount` | disk images |
@@ -74,6 +76,39 @@ $ c64 screen
 | `c64 reset` / `reboot` / `pause` / `resume` / `menu` | machine control |
 | `c64 find [--save]` | find Ultimates on the local network |
 | `c64 info` / `drives` | status (including whether the DMA service is used) |
+
+## Build loop
+
+Write 6502 code on your computer, see it run on the real C64 a moment after you save:
+
+```
+c64 pview                      # in one terminal split: the C64 screen
+c64 watch hello.asm            # in another: rebuild + run on every save
+```
+
+`c64 asm` assembles with [64tass](https://sourceforge.net/projects/tass64/) (`64tass -C -a -B -Wall`),
+prints errors as `file:line:col`, and sends nothing when the build fails. Another assembler works through
+the config, with `{src}` and `{prg}` as placeholders:
+
+```
+asm = acme -f cbm -o {prg} {src}
+```
+
+**Fast start:** the Ultimate's own run command resets the C64 and takes about 1.8 s. When the C64 is at the
+READY prompt (`$9D`=`$80`, `$CC`=0), `c64` writes the program straight into RAM, sets the BASIC end pointer
+and types `RUN` (or `SYS` for machine code at another address): about 0.1 s. A running program is stopped
+with RUN/STOP first (about 0.4 s total). Programs that never check RUN/STOP fall back to the reset route;
+`--reset` forces it. Call the KERNAL STOP routine (`jsr $ffe1`) in your main loop and Esc stops your program
+too. See [examples/hello.asm](examples/hello.asm).
+
+**Neovim:** build with `:make`, errors land in the quickfix list:
+
+```lua
+vim.api.nvim_create_autocmd("FileType", { pattern = { "asm", "64tass" }, callback = function()
+  vim.opt_local.makeprg = "c64 asm %"
+  vim.opt_local.errorformat = "%f:%l:%c: %trror: %m,%f:%l:%c: %tarning: %m,%-G%.%#"
+end })
+```
 
 ## How some of it works
 
@@ -109,7 +144,7 @@ $ c64 screen
 ## Status
 
 Tested on a C64 Ultimate (firmware 1.1.0, Wi-Fi): `info`, `screen`, `tview`, `type`, `stop`, `peek`, `poke`,
-`pause`/`resume`, `config`, `pview`/`pshot` (text, sprites, bitmap), `find`, DMA writes and fallback. Written from the API docs but not yet tried: `run`, `load`, `crt`, `sid`, `mod`,
+`pause`/`resume`, `config`, `pview`/`pshot` (text, sprites, bitmap), `find`, DMA writes and fallback, `asm`/`watch`/`run` (fast and reset route). Written from the API docs but not yet tried: `load`, `crt`, `sid`, `mod`,
 `mount`, `view`, `shot`.
 
 API reference: https://1541u-documentation.readthedocs.io/en/latest/api/api_calls.html

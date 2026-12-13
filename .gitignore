@@ -4,3 +4,4 @@ __pycache__/
 passwd
 config
 .DS_Store
+*.prg

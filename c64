@@ -10,7 +10,7 @@ Configuration (environment variables win over the config file):
       password = secret            (or)   password_file = ~/c64/passwd
 Run `c64 help` for commands.
 """
-import base64, glob, json, os, select, socket, struct, sys, termios, time, tty, zlib, fcntl
+import base64, glob, json, os, shlex, subprocess, select, socket, struct, sys, termios, time, tty, zlib, fcntl
 import urllib.request, urllib.parse, urllib.error
 
 CONFIG_FILE = os.path.expanduser(os.environ.get("C64_CONFIG", "~/.config/c64ctl/config"))
@@ -927,6 +927,125 @@ def cmd_info(args):
         print("DMA service: off or unreachable (everything uses HTTP; that's fine)")
 
 
+# ---------- build loop: assemble, send, run ----------
+#
+# Default assembler: 64tass. Any other works through the config, e.g.
+#   asm = acme -f cbm -o {prg} {src}
+#   asm = java -jar ~/KickAss.jar {src} -o {prg}
+
+ASM_DEFAULT = "64tass -C -a -B -Wall -q {src} -o {prg}"
+WATCH_EXT = (".asm", ".s", ".inc", ".i", ".a", ".src", ".bin", ".sid", ".prg")
+
+
+def assemble(src):
+    """Assemble src next to itself as .prg. Returns the .prg path, or None on errors
+    (the assembler's messages go to stderr as file:line:col, ready for an editor's quickfix)."""
+    prg = os.path.splitext(src)[0] + ".prg"
+    tmpl = os.environ.get("C64_ASM") or CONFIG.get("asm") or ASM_DEFAULT
+    cmd = [a.format(src=src, prg=prg) for a in shlex.split(os.path.expanduser(tmpl))]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit(f"c64: assembler '{cmd[0]}' not found (set 'asm = ...' in {CONFIG_FILE})")
+    msgs = (r.stdout + r.stderr).strip()
+    if msgs:
+        print(msgs, file=sys.stderr)
+    return prg if r.returncode == 0 and os.path.exists(prg) else None
+
+
+def at_ready():
+    """BASIC sits at the READY prompt: direct mode ($9D=$80) and the cursor waits for input ($CC=0)."""
+    z = peek(0x9D, 0xCC - 0x9D + 1)
+    return z[0] == 0x80 and z[-1] == 0
+
+
+def fast_run(data):
+    """Run a PRG without the firmware's reset (which takes ~1.8 s): stop what's running, write the
+    program into RAM and type RUN (or SYS for machine code). Returns False when that isn't possible
+    (e.g. a program that never checks RUN/STOP); then the caller uses the reset route."""
+    load = data[0] | data[1] << 8
+    end = load + len(data) - 2
+    if load < 0x0801 or end > 0xD000:  # zero page/stack/KERNAL areas or I/O: let the firmware do it
+        return False
+    if not at_ready():
+        run_stop()
+        for _ in range(10):
+            time.sleep(0.05)
+            if at_ready():
+                break
+        else:
+            return False
+    poke(load, data[2:])
+    if load == 0x0801:
+        poke(0x2D, bytes([end & 0xFF, end >> 8]))  # end of BASIC program, as LOAD would set it
+        cmd = "RUN"
+    else:
+        cmd = f"SYS{load}"
+    put_keys([0x93] + [ord(c) for c in cmd] + [0x0D])  # clear screen, then RUN/SYS + RETURN
+    return True
+
+
+def run_prg(data, reset=False):
+    """Returns how it was started: 'fast' or 'reset'."""
+    if not reset and fast_run(data):
+        return "fast"
+    api("POST", "/runners:run_prg", data=data)
+    return "reset"
+
+
+def build_and_run(src, run=True, reset=False, stamp=""):
+    t = time.monotonic()
+    prg = assemble(src)
+    if not prg:
+        print(f"\x1b[31m{stamp}✗ {src}: build failed, nothing sent\x1b[0m", file=sys.stderr)
+        return False
+    data = readfile(prg)
+    end = (data[0] | data[1] << 8) + len(data) - 2
+    what = "built"
+    if run:
+        what = "running" if run_prg(data, reset) == "fast" else "running (after reset)"
+    print(f"\x1b[32m{stamp}✓ {os.path.basename(prg)}  ${data[0] | data[1] << 8:04X}-${end - 1:04X}  "
+          f"{len(data) - 2} bytes  {what} in {time.monotonic() - t:.2f} s\x1b[0m")
+    return True
+
+
+def cmd_asm(args):
+    src = [a for a in args if not a.startswith("-")][0]
+    ok = build_and_run(src, run="--no-run" not in args, reset="--reset" in args)
+    sys.exit(0 if ok else 1)
+
+
+def cmd_watch(args):
+    """Rebuild and run on every save of the source or anything next to it it may include."""
+    src = args[0]
+    folder = os.path.dirname(os.path.abspath(src))
+    prg = os.path.abspath(os.path.splitext(src)[0] + ".prg")
+
+    def stamp():
+        st = {}
+        for f in os.listdir(folder):
+            p = os.path.join(folder, f)
+            if f.lower().endswith(WATCH_EXT) and p != prg and os.path.isfile(p):
+                st[p] = os.stat(p).st_mtime_ns
+        return st
+
+    sys.stdout.reconfigure(line_buffering=True)  # show results at once, also when piped
+    dma_open()  # a long session: faster writes if the DMA service is on
+    print(f"watching {folder} for {src} (Ctrl-C stops)")
+    build_and_run(src)
+    last = stamp()
+    try:
+        while True:
+            time.sleep(0.25)
+            now = stamp()
+            if now != last:
+                time.sleep(0.1)  # let the editor finish writing
+                last = stamp()
+                build_and_run(src, stamp=time.strftime("%H:%M:%S  "))
+    except KeyboardInterrupt:
+        print()
+
+
 # ---------- other commands ----------
 
 def cmd_peek(args):
@@ -987,6 +1106,8 @@ COMMANDS = {
     "info":    (cmd_info, "info", "machine and firmware info, DMA service status"),
     "find":    (cmd_find, "find [--save]", "find Ultimates on the local network (--save: store as host)"),
     "drives":  (lambda a: show(api("GET", "/drives")), "drives", "drive status"),
+    "asm":     (need(1, "asm FILE.asm")(cmd_asm), "asm FILE.asm [--no-run|--reset]", "assemble (64tass by default) and run"),
+    "watch":   (need(1, "watch FILE.asm")(cmd_watch), "watch FILE.asm", "rebuild and run on every save"),
     "run":     (need(1, "run FILE.prg")(lambda a: api("POST", "/runners:run_prg", data=readfile(a[0]))), "run FILE.prg", "upload a PRG, load and RUN it"),
     "load":    (need(1, "load FILE.prg")(lambda a: api("POST", "/runners:load_prg", data=readfile(a[0]))), "load FILE.prg", "upload a PRG and load it (no RUN)"),
     "crt":     (need(1, "crt FILE.crt")(lambda a: api("POST", "/runners:run_crt", data=readfile(a[0]))), "crt FILE.crt", "start a cartridge image"),
