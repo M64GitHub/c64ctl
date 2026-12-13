@@ -99,6 +99,13 @@ More, including Neovim `:make` and other assemblers: **[docs/build-loop.md](docs
 
 *[examples/m64demo](examples/m64demo): PETSCII logo, 10 PRINT maze, sine-wave sprites and SID music, captured with `c64 pshot`.*
 
+![Astra by mrdoob, started with c64 crt, shown in c64 pview](docs/astra-crt.png)
+
+![Astra by mrdoob in c64 pview](docs/astra-gallery.png)
+
+*[Astra](https://x.com/mrdoob/status/2131945561448452247) by mrdoob: started with `c64 crt astra.crt`, its
+multicolor bitmaps shown by the software VIC over Wi-Fi.*
+
 ![c64 pview: the real C64 screen in kitty over Wi-Fi](docs/pview-basic.png)
 
 *`c64 pview` in kitty: typing goes to the C64.*
@@ -117,7 +124,7 @@ More, including Neovim `:make` and other assemblers: **[docs/build-loop.md](docs
 
 Tested on a C64 Ultimate (firmware 1.1.0, Wi-Fi): `pview`/`pshot` (text, sprites, bitmap), `tview`, `screen`,
 `type`, `stop`, `asm`/`watch`/`run` (fast and reset route), `peek`, `poke`, `pause`/`resume`, `config`, `find`,
-`info`, `sid`, DMA writes and fallback. Written from the API docs but not yet tried: `load`, `crt`, `mod`,
+`info`, `sid`, `crt`, DMA writes and fallback. Written from the API docs but not yet tried: `load`, `mod`,
 `mount`, `view`, `shot`.
 
 API reference: https://1541u-documentation.readthedocs.io/en/latest/api/api_calls.html
