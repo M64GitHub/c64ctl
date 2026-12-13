@@ -6,6 +6,14 @@ over the network, using the Ultimate's REST API.
 One Python file, standard library only. See the C64's screen in your terminal, type on it, press RUN/STOP,
 run programs, play SIDs, peek and poke memory.
 
+![c64 pview: the real C64 screen in kitty over Wi-Fi](docs/pview-basic.png)
+
+*`c64 pview`: the C64 Ultimate's screen in a kitty window over Wi-Fi, about 10 fps. Typing goes to the C64.*
+
+![Esc in pview presses RUN/STOP](docs/pview-run-stop.png)
+
+*Esc in pview is RUN/STOP: `BREAK IN 10`.*
+
 ```
 $ c64 type '10 print "hello! ";\n20 goto 10\nrun\n'
 $ c64 stop
