@@ -3,11 +3,12 @@
 #
 #   +------------------+------------------+
 #   | nvim FILE.asm    |                  |
-#   |                  |    c64 pview     |
+#   |                  |    c64 view      |
 #   +------------------+   (the C64)      |
 #   | c64 watch        |                  |
 #   +------------------+------------------+
 #
+# c64 view shows the real video stream on wired Ethernet and falls back to pview on Wi-Fi.
 # Needs kitty remote control (allow_remote_control + listen_on in kitty.conf).
 set -e
 src=${1:?usage: c64-studio FILE.asm}
@@ -20,7 +21,7 @@ cd $dir
 
 # right half: the C64 screen
 kitty @ launch --type=window --location=vsplit --bias=50 --keep-focus --hold --env "PATH=$PATH" \
-    --title "C64" --cwd "$dir" c64 pview >/dev/null
+    --title "C64" --cwd "$dir" c64 view >/dev/null
 # below the editor: rebuild + run on every save
 kitty @ launch --type=window --location=hsplit --bias=22 --keep-focus --hold --env "PATH=$PATH" \
     --title "c64 watch" --cwd "$dir" c64 watch "$file" >/dev/null

@@ -7,6 +7,7 @@ Configuration (environment variables win over the config file):
   C64_HOST, C64_PASSWORD
   ~/.config/c64ctl/config with lines like:
       host = 192.168.1.64
+      host = 192.168.1.64, 192.168.178.68   (several: the first reachable wins)
       password = secret            (or)   password_file = ~/c64/passwd
 Run `c64 help` for commands.
 """
@@ -28,8 +29,22 @@ def load_config():
 
 
 CONFIG = load_config()
-HOST = os.environ.get("C64_HOST") or CONFIG.get("host") or ""
+HOSTS = [h.strip() for h in (os.environ.get("C64_HOST") or CONFIG.get("host") or "").split(",") if h.strip()]
+HOST = HOSTS[0] if HOSTS else ""
 API = f"http://{HOST}/v1"
+
+
+def pick_host(hosts):
+    """First host that accepts a connection on port 80, e.g. wired Ethernet before Wi-Fi."""
+    if len(hosts) < 2:
+        return hosts[0] if hosts else ""
+    for h in hosts:
+        try:
+            socket.create_connection((h, 80), timeout=0.3).close()
+            return h
+        except OSError:
+            pass
+    return hosts[0]
 
 # Colodore-ish C64 palette
 PALETTE = [
@@ -523,9 +538,20 @@ def cmd_tview(args):
 
 
 def cmd_view(args):
-    """Live C64 screen in kitty; typed keys go to the C64 keyboard buffer. Ctrl-] quits."""
+    """Live C64 screen in kitty; typed keys go to the C64 keyboard buffer. Ctrl-] quits.
+    Falls back to pview (software VIC) when the stream doesn't come, e.g. on Wi-Fi only."""
     vs = VideoStream()
-    vs.start()
+    try:
+        vs.start()
+        vs.sock.settimeout(1.5)
+        vs.sock.recv(2048)
+    except (SystemExit, socket.timeout, OSError):
+        vs.stop()
+        vs.sock.close()
+        print("c64 view: no video stream (wired Ethernet needed), using pview", file=sys.stderr)
+        time.sleep(1)
+        return cmd_pview(args)
+    vs.sock.settimeout(None)
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     out = sys.stdout.buffer
@@ -1128,7 +1154,7 @@ COMMANDS = {
     "poke":    (need(2, "poke ADDR BYTE...")(cmd_poke), "poke ADDR BYTE...", "write hex bytes to memory"),
     "screen":  (cmd_screen, "screen", "print the text screen"),
     "type":    (need(1, "type TEXT")(cmd_type), "type TEXT", "type into the keyboard buffer (\\n = RETURN)"),
-    "view":    (cmd_view, "view", "live screen in kitty, keys go to the C64 (Ctrl-] quits)"),
+    "view":    (cmd_view, "view", "live 50 fps screen via the video stream (Ethernet), else pview"),
     "tview":   (cmd_tview, "tview", "text-mode remote desktop over Wi-Fi (Ctrl-] quits)"),
     "pview":   (cmd_pview, "pview", "pixel screen over Wi-Fi via a software VIC (Esc = RUN/STOP)"),
     "pshot":   (cmd_pshot, "pshot [FILE.png]", "screenshot via the software VIC (works over Wi-Fi)"),
@@ -1154,6 +1180,8 @@ def main():
     name, args = sys.argv[1], sys.argv[2:]
     if name not in COMMANDS:
         sys.exit(f"c64: unknown command '{name}' (try c64 help)")
+    HOST = pick_host(HOSTS)
+    API = f"http://{HOST}/v1"
     if not HOST and name != "find":
         found = discover()
         if len(found) != 1:

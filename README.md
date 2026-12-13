@@ -34,7 +34,9 @@ One Python file, standard library only:
    password = secret              # or: password_file = ~/c64/passwd
    ```
 
-   Environment variables `C64_HOST` and `C64_PASSWORD` work too.
+   Environment variables `C64_HOST` and `C64_PASSWORD` work too. With both a cable and Wi-Fi, list both
+   addresses, wired first: `host = 192.168.1.64, 192.168.178.68`. `c64` uses the first one that answers, and
+   `c64 view` falls back to `pview` when there is no video stream.
 
 Optional:
 
