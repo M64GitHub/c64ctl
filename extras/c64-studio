@@ -1,0 +1,28 @@
+#!/bin/zsh
+# c64-studio FILE.asm - kitty layout for the C64 Ultimate build loop:
+#
+#   +------------------+------------------+
+#   | nvim FILE.asm    |                  |
+#   |                  |    c64 pview     |
+#   +------------------+   (the C64)      |
+#   | c64 watch        |                  |
+#   +------------------+------------------+
+#
+# Needs kitty remote control (allow_remote_control + listen_on in kitty.conf).
+set -e
+src=${1:?usage: c64-studio FILE.asm}
+[[ -f $src ]] || { echo "c64-studio: $src not found" >&2; exit 1 }
+dir=${src:A:h}
+file=${src:t}
+cd $dir
+# kitty @ launch starts commands without a shell, with the environment kitty was started
+# with (from the Dock: no ~/bin, no /opt/homebrew/bin). Hand over our PATH.
+
+# right half: the C64 screen
+kitty @ launch --type=window --location=vsplit --bias=50 --keep-focus --hold --env "PATH=$PATH" \
+    --title "C64" --cwd "$dir" c64 pview >/dev/null
+# below the editor: rebuild + run on every save
+kitty @ launch --type=window --location=hsplit --bias=22 --keep-focus --hold --env "PATH=$PATH" \
+    --title "c64 watch" --cwd "$dir" c64 watch "$file" >/dev/null
+# this window: the editor
+exec nvim "$file"
