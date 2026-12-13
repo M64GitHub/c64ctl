@@ -64,7 +64,7 @@ Optional:
 | `c64 reset` / `reboot` / `pause` / `resume` / `menu` | machine control |
 | `c64 find [--save]` | find Ultimates on the local network |
 | `c64 info` / `drives` | status (including whether the DMA service is used) |
-| `c64 view` / `shot` | the Ultimate's own video stream (needs wired Ethernet, untested) |
+| `c64 view` / `shot` | the Ultimate's own video stream: the real VIC picture at 50 fps (needs wired Ethernet), keys go to the C64, **Ctrl-]** quits |
 
 ```
 $ c64 type '10 print "hello! ";\n20 goto 10\nrun\n'

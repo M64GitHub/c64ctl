@@ -534,6 +534,9 @@ def cmd_view(args):
     tty.setraw(fd)
     pending = []
     last_draw = 0.0
+    got = drawn = 0
+    t_fps = time.monotonic()
+    fps = ""
     try:
         while True:
             r, _, _ = select.select([vs.sock, fd], [], [], 2.0)
@@ -554,16 +557,22 @@ def cmd_view(args):
                         f = vs.feed(vs.sock.recv(2048))
                         if f is not None:
                             rows = f
+                            got += 1
                 except BlockingIOError:
                     pass
                 vs.sock.setblocking(True)
                 now = time.monotonic()
-                if rows and now - last_draw > 0.03:
+                if now - t_fps >= 1.0:
+                    fps = f"in {got / (now - t_fps):4.1f} fps  drawn {drawn / (now - t_fps):4.1f} fps"
+                    got = drawn = 0
+                    t_fps = now
+                if rows and now - last_draw > 0.015:
                     last_draw = now
+                    drawn += 1
                     w, h = vs.width, len(rows)
                     nc, nrows, trows, x0 = fit_cells(w, h)
                     out.write(f"\x1b[1;{x0}H".encode() + kitty_image(rows_to_rgb(rows), w, h, nc, nrows))
-                    out.write(f"\x1b[{trows};1H\x1b[2m c64 view  {HOST}  Ctrl-] quits\x1b[0m".encode())
+                    out.write(f"\x1b[{trows};1H\x1b[2m c64 view  {HOST}  {fps}  Ctrl-] quits\x1b[0m\x1b[K".encode())
                     out.flush()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)

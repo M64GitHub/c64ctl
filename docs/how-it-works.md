@@ -11,8 +11,13 @@ DMA service (TCP port 64) and its ident service (UDP port 64). Everything here w
   on Wi-Fi, whatever the size up to a few KB (16 KB take about 80 ms). Parallel requests break it (truncated
   responses), so c64ctl never sends them. Fewer requests mean more speed, everywhere.
 - **The video stream** (`/v1/streams/video:start`, UDP port 11000) fails on Wi-Fi with "No Operational Network
-  Interface"; starting it over the DMA service sends nothing either. It probably needs the wired Ethernet
-  port. `c64 view` and `c64 shot` use it and are untested.
+  Interface"; starting it over the DMA service sends nothing either. It needs the wired Ethernet port, and
+  there it works: `c64 view` shows the real VIC picture at the full 50 fps (PAL), border included.
+  Each 780-byte UDP packet has a 12-byte header (sequence, frame, line with bit 15 set on the last packet of a
+  frame, 384 pixels per line, 4 lines per packet, 4 bits per pixel, encoding 0) and then 4 lines of 4-bit color
+  indexes, low nibble = left pixel. 68 packets make a 384×272 frame, about 2.5 MB/s.
+  On macOS, the firewall must let the stream in: turn off "Block all incoming connections" and allow incoming
+  connections for Homebrew's `Python.app` (allowing `python3` alone is not enough).
 
 ## pview: a software VIC-II
 
