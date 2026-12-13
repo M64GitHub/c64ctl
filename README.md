@@ -117,7 +117,7 @@ More, including Neovim `:make` and other assemblers: **[docs/build-loop.md](docs
 
 Tested on a C64 Ultimate (firmware 1.1.0, Wi-Fi): `pview`/`pshot` (text, sprites, bitmap), `tview`, `screen`,
 `type`, `stop`, `asm`/`watch`/`run` (fast and reset route), `peek`, `poke`, `pause`/`resume`, `config`, `find`,
-`info`, DMA writes and fallback. Written from the API docs but not yet tried: `load`, `crt`, `sid`, `mod`,
+`info`, `sid`, DMA writes and fallback. Written from the API docs but not yet tried: `load`, `crt`, `mod`,
 `mount`, `view`, `shot`.
 
 API reference: https://1541u-documentation.readthedocs.io/en/latest/api/api_calls.html
