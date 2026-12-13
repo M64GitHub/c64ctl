@@ -101,13 +101,15 @@ def peek(addr, length=1):
 # after each disconnect, so only long-running commands (views, typing) open it.
 # There is no memory-read command, so reads always use HTTP.
 
-DMA_WRITE, DMA_IDENTIFY, DMA_AUTH = 0xFF06, 0xFF0E, 0xFF1F
+DMA_KEYB, DMA_WRITE, DMA_IDENTIFY, DMA_AUTH = 0xFF03, 0xFF06, 0xFF0E, 0xFF1F
 _dma = None  # open DmaLink, False = unavailable, None = not tried
 
 
 class DmaLink:
     def __init__(self):
         self.s = socket.create_connection((HOST, 64), timeout=0.5)
+        # Small request/reply messages: without this, Nagle + delayed ACKs cost ~250 ms each
+        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.s.settimeout(1.0)
         self._send(DMA_AUTH, password().encode())
         if self._recv(1) != b"\x01":
@@ -115,8 +117,17 @@ class DmaLink:
         self.s.settimeout(3.0)
         self.ident = self.identify()
 
+    @staticmethod
+    def _msg(cmd, payload=b""):
+        return struct.pack("<HH", cmd, len(payload)) + payload
+
     def _send(self, cmd, payload=b""):
-        self.s.sendall(struct.pack("<HH", cmd, len(payload)) + payload)
+        self.s.sendall(self._msg(cmd, payload))
+
+    def _fenced(self, msgs):
+        """Send messages plus IDENTIFY in one packet, wait for the reply: all done when we return."""
+        self.s.sendall(b"".join(msgs) + self._msg(DMA_IDENTIFY))
+        self._recv(self._recv(1)[0])
 
     def _recv(self, n):
         buf = b""
@@ -132,9 +143,12 @@ class DmaLink:
         return self._recv(self._recv(1)[0]).decode(errors="replace")
 
     def write(self, addr, data):
-        for i in range(0, len(data), 4096):
-            self._send(DMA_WRITE, struct.pack("<H", (addr + i) & 0xFFFF) + data[i:i + 4096])
-        self.identify()  # round trip as a fence: the write is done when we return
+        self._fenced([self._msg(DMA_WRITE, struct.pack("<H", (addr + i) & 0xFFFF) + data[i:i + 4096])
+                      for i in range(0, len(data), 4096)])
+
+    def keys(self, codes):
+        """Fill the keyboard buffer ($0277) and set the count ($C6) in one command."""
+        self._fenced([self._msg(DMA_KEYB, bytes(codes))])
 
 
 def dma_open():
@@ -245,6 +259,19 @@ def petscii(ch):
     return None
 
 
+def put_keys(codes):
+    """Put up to 10 PETSCII codes into the keyboard buffer (it must be empty)."""
+    global _dma
+    if _dma:
+        try:
+            _dma.keys(codes)
+            return
+        except OSError:
+            _dma = False
+    poke(0x0277, bytes(codes))
+    poke(0x00C6, bytes([len(codes)]))
+
+
 def type_bytes(codes):
     for i in range(0, len(codes), 10):
         chunk = codes[i:i + 10]
@@ -252,8 +279,7 @@ def type_bytes(codes):
             if peek(0xC6)[0] == 0:
                 break
             time.sleep(0.02)
-        poke(0x0277, bytes(chunk))
-        poke(0x00C6, bytes([len(chunk)]))
+        put_keys(chunk)
 
 
 def cmd_type(args):
@@ -427,8 +453,7 @@ def parse_keys(keys, pending):
 
 def flush_keys(pending):
     if pending and peek(0xC6)[0] == 0:
-        poke(0x0277, bytes(pending[:10]))
-        poke(0x00C6, bytes([len(pending[:10])]))
+        put_keys(pending[:10])
         del pending[:10]
 
 
