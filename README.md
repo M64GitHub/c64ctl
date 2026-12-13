@@ -97,7 +97,7 @@ More, including Neovim `:make` and other assemblers: **[docs/build-loop.md](docs
 
 ![m64demo running on a C64 Ultimate](docs/m64demo.png)
 
-*[examples/m64demo](examples/m64demo): PETSCII logo, 10 PRINT maze, sine-wave sprites, captured with `c64 pshot`.*
+*[examples/m64demo](examples/m64demo): PETSCII logo, 10 PRINT maze, sine-wave sprites and SID music, captured with `c64 pshot`.*
 
 ![c64 pview: the real C64 screen in kitty over Wi-Fi](docs/pview-basic.png)
 

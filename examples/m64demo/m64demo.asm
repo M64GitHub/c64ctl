@@ -1,4 +1,4 @@
-; m64demo.asm - M64 logo in PETSCII, 10 PRINT maze, sine-wave sprites  (64tass)
+; m64demo.asm - M64 logo in PETSCII, 10 PRINT maze, sine-wave sprites, music  (64tass)
 ;
 ;   c64 watch m64demo.asm      edit the knobs below, save, watch it change
 ;
@@ -11,6 +11,7 @@ BACK    = 0                     ; background color
 SPEEDX  = 2                     ; sprite snake speed, horizontal
 SPEEDY  = 3                     ; ... and vertical
 SPREAD  = 16                    ; distance between the balls on the path
+MUSIC   = true                  ; play club64.sid (Mario64 / F4CG, 2018)
 
 ; colors of the 8 balls (sprite 0 ... 7), rim and highlight
 BALLS   = [2, 8, 7, 5, 3, 14, 4, 10]
@@ -36,12 +37,14 @@ TEXT2_Y = 22
 screen  = $0400
 colram  = $d800
 
-; zero page
-seed    = $fb                   ; $fb/$fc: random generator
-t       = $fd                   ; frame counter
-tx      = $fe                   ; sprite path phases
-ty      = $02
-msb     = $03                   ; sprite x bit 8 collector ($03/$04 are free while we run)
+; the tune: a PSID v2 file, loaded at $e000 (under the KERNAL ROM), init $e000, play $e003
+SID_FILE  = "club64.sid"
+SID_LOAD  = $e000
+SID_INIT  = $e000
+SID_PLAY  = $e003
+SID_SKIP  = $7c + 2             ; PSID v2 header + load address
+
+; variables live in normal RAM (see the end): the player may use any zero page address
 
 ;--- BASIC start: 2026 SYS start --------------------------------------------
 
@@ -64,6 +67,9 @@ main    lda #$fb                ; wait for the lower border: once per frame
         sta $d020
         lda #BACK
         sta $d021
+        .if MUSIC
+        jsr music_play
+        .endif
         jsr sprites
         jsr colors
         inc t
@@ -72,6 +78,10 @@ main    lda #$fb                ; wait for the lower border: once per frame
 
 quit    lda #0                  ; back to a normal BASIC screen
         sta $d015
+        ldx #$18                ; silence the SID
+-       sta $d400,x
+        dex
+        bpl -
         lda #14
         sta $d020
         lda #6
@@ -85,6 +95,9 @@ init    lda #BORDER
         sta $d020
         lda #BACK
         sta $d021
+        .if MUSIC
+        jsr music_init
+        .endif
         lda $d012               ; a different maze every run
         ora #1
         sta seed
@@ -156,6 +169,48 @@ maze    lda seed                ; 16-bit Galois LFSR -> $4d or $4e (diagonals)
         and #1
         clc
         adc #$4d
+        rts
+
+;--- music: the tune lives under the KERNAL ROM -----------------------------
+
+music_init
+        lda #<sid_data          ; copy the tune to $e000 (writes go to the RAM under the ROM)
+        sta $fb
+        lda #>sid_data
+        sta $fc
+        lda #<SID_LOAD
+        sta $fd
+        lda #>SID_LOAD
+        sta $fe
+        ldx #(len(sid_bin) + 255) / 256
+        ldy #0
+-       lda ($fb),y
+        sta ($fd),y
+        iny
+        bne -
+        inc $fc
+        inc $fe
+        dex
+        bne -
+        lda #0                  ; song 1
+        ldx #<SID_INIT
+        ldy #>SID_INIT
+        bne music_call
+
+music_play
+        ldx #<SID_PLAY
+        ldy #>SID_PLAY
+music_call
+        stx music_jsr+1
+        sty music_jsr+2
+        sei                     ; no IRQ while the KERNAL is switched out: its vector would be RAM
+        ldx #$35                ; RAM at $e000, I/O stays on
+        stx $01
+music_jsr
+        jsr SID_PLAY            ; (address patched above)
+        lda #$37                ; KERNAL back
+        sta $01
+        cli
         rts
 
 ;--- sprites: a snake of 8 balls on a Lissajous path -----------------------
@@ -296,8 +351,19 @@ ballcol .byte BALLS
 bitmask .byte 1, 2, 4, 8, 16, 32, 64, 128
 xpos    .fill 8
 ypos    .fill 8
+seed    .word 0                 ; random generator
+t       .byte 0                 ; frame counter
+tx      .byte 0                 ; sprite path phases
+ty      .byte 0
+msb     .byte 0                 ; sprite x bit 8 collector
 
         .enc "screen"
 text1   .text " ** c64 ultimate  -  live over wi-fi ** "
 text2   .text " c64ctl by m64  -  github.com/m64github "
         .cerror len(text1) != 40 || len(text2) != 40, "text lines must be 40 characters"
+
+        .if MUSIC
+sid_bin = binary(SID_FILE, SID_SKIP)
+sid_data
+        .binary SID_FILE, SID_SKIP
+        .endif

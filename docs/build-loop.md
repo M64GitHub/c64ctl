@@ -94,8 +94,16 @@ enabled_layouts splits,stack
 - [examples/hello.asm](../examples/hello.asm): the smallest useful program: text, a border that cycles with
   the raster, and the STOP check.
 - [examples/m64demo](../examples/m64demo): the M64 logo in PETSCII quarter blocks with a color glint, a 10 PRINT
-  maze with a diagonal color wave, rainbow text and a snake of 8 multicolor sprites on a Lissajous path. The
-  knobs at the top of `m64demo.asm` (border, colors, sprite speed, color tables) are made for live editing.
+  maze with a diagonal color wave, rainbow text, a snake of 8 multicolor sprites on a Lissajous path, and
+  music: *Club64* by Mario64 (F4CG, 2018). The knobs at the top of `m64demo.asm` (border, colors, sprite speed,
+  color tables, `MUSIC = false`) are made for live editing.
+
+  The tune loads at `$e000`, under the KERNAL ROM. The PRG carries it compactly after the code and copies it
+  there at startup (writes always reach the RAM under a ROM), so the PRG ends below `$d000` and `c64 watch`
+  keeps the fast start. `play` runs once per frame with the KERNAL switched out (`$01` = `$35`) and interrupts
+  off, because an IRQ would otherwise jump through `$fffe` in RAM. Everything per frame (music, sprites, about
+  1500 color RAM writes) ends around raster line 196 of 312, so it holds 50 Hz.
+
   `gen_data.py` turns a pixel-art PNG into the PETSCII data (`data.inc`); it looks up the 16 quarter-block
   characters in the real character ROM instead of hardcoding screen codes:
 
