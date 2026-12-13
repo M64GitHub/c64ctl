@@ -3,6 +3,10 @@
 Remote control for the **Commodore 64 Ultimate** (and other Ultimate-64 based machines) from your terminal,
 over the network, using the Ultimate's REST API.
 
+**Works over Wi-Fi, with no cable and no monitor.** The C64 Ultimate's built-in video stream only works on
+wired Ethernet, so `c64 pview` rebuilds the picture itself: a software VIC-II reads screen, color RAM, charset,
+bitmap and sprites over Wi-Fi and draws the real C64 screen in your terminal at about 10 fps.
+
 One Python file, standard library only. See the C64's screen in your terminal, type on it, press RUN/STOP,
 run programs, play SIDs, peek and poke memory.
 
