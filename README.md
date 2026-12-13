@@ -37,7 +37,9 @@ $ c64 screen
    **Web Remote Control Service** (optionally set a network password).
    Then **Save to Flash**, otherwise the settings are gone after a power cycle.
 2. Put `c64` on your `PATH` (e.g. `ln -s "$PWD/c64" ~/bin/c64`). Needs Python 3.
-3. Tell it where your C64 is, in `~/.config/c64ctl/config`:
+3. Find your C64: `c64 find` lists every Ultimate on your network, and `c64 find --save` stores it as the
+   host (needs **Ultimate Ident Service** enabled). With no host configured, `c64` looks for it on every
+   call by itself. Or set it by hand, in `~/.config/c64ctl/config`:
 
    ```
    host = 192.168.1.64
@@ -45,6 +47,9 @@ $ c64 screen
    ```
 
    or with environment variables `C64_HOST` and `C64_PASSWORD`.
+
+   Optional: enable **Ultimate DMA Service** too. `c64` detects it and uses it for faster writes (typing,
+   RUN/STOP) in long sessions. Without it, everything works over HTTP. `c64 info` shows which one is in use.
 
    `pview`/`pshot` need the C64 character ROM (`chargen`, 4096 bytes). It's found automatically if
    [VICE](https://vice-emu.sourceforge.io/) is installed; otherwise add `chargen = /path/to/chargen`.
@@ -67,7 +72,8 @@ $ c64 screen
 | `c64 peek ADDR [LEN]` / `poke ADDR BYTE...` | read / write memory (hex) |
 | `c64 config [CAT [ITEM [VALUE]]]` / `save` | read or change settings, save to flash |
 | `c64 reset` / `reboot` / `pause` / `resume` / `menu` | machine control |
-| `c64 info` / `drives` | status |
+| `c64 find [--save]` | find Ultimates on the local network |
+| `c64 info` / `drives` | status (including whether the DMA service is used) |
 
 ## How some of it works
 
@@ -85,8 +91,17 @@ $ c64 screen
 - **Typing** writes PETSCII into the KERNAL keyboard buffer (`$0277`, count in `$C6`), 10 keys at a time.
 - **RUN/STOP** isn't in the keyboard buffer, and `$91` gets overwritten by the next IRQ. So `c64 stop`
   writes a one-shot routine to `$02A7`, pauses the CPU, points the KERNAL STOP vector (`$0328`) at it and
-  resumes. The routine reports STOP once and restores the vector to `$F6ED`. Works for BASIC and anything that
-  calls the KERNAL STOP routine; programs that scan the keyboard themselves won't notice.
+  resumes. The routine reports STOP once and restores the original vector (so a program that disabled
+  RUN/STOP stays that way). If nothing calls STOP within 150 ms (e.g. at the READY prompt), the hook is
+  removed again, like a real key press that nobody read. Works for BASIC and anything that calls the KERNAL
+  STOP routine; programs that scan the keyboard themselves won't notice.
+- **DMA service** (TCP port 64, optional): one persistent, password-authenticated connection; a write takes
+  about 8 ms instead of about 30 ms per HTTP request. The Ultimate serves one DMA client at a time and pauses
+  2 s after each disconnect, so only long-running commands (`pview`, `tview`, long `type` texts) open it, and
+  a second `c64` falls back to HTTP while one holds it. It has no memory-read command, so `pview` reads over
+  HTTP either way. Turn it off with `dma = off` in the config or `C64_DMA=off`.
+- **Discovery** uses the ident service (UDP port 64). Broadcasts don't reach a C64 Ultimate on Wi-Fi, so
+  `c64 find` asks every address in the local /24 directly; it takes about 1.5 s.
 - **`view` / `shot`** ask the Ultimate to stream VIC frames over UDP (port 11000). On a C64 Ultimate connected
   by Wi-Fi this fails with "No Operational Network Interface"; it probably needs the wired Ethernet port.
   Untested so far.
@@ -94,7 +109,7 @@ $ c64 screen
 ## Status
 
 Tested on a C64 Ultimate (firmware 1.1.0, Wi-Fi): `info`, `screen`, `tview`, `type`, `stop`, `peek`, `poke`,
-`pause`/`resume`, `config`, `pview`/`pshot` (text, sprites, bitmap). Written from the API docs but not yet tried: `run`, `load`, `crt`, `sid`, `mod`,
+`pause`/`resume`, `config`, `pview`/`pshot` (text, sprites, bitmap), `find`, DMA writes and fallback. Written from the API docs but not yet tried: `run`, `load`, `crt`, `sid`, `mod`,
 `mount`, `view`, `shot`.
 
 API reference: https://1541u-documentation.readthedocs.io/en/latest/api/api_calls.html

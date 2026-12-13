@@ -94,7 +94,76 @@ def peek(addr, length=1):
     return api("GET", "/machine:readmem", {"address": f"{addr:04X}", "length": length}, raw=True)
 
 
+# ---------- Ultimate DMA service (TCP 64): faster writes in long sessions ----------
+#
+# Optional. One persistent, password-authenticated connection; writes take ~8 ms instead
+# of ~30 ms per HTTP request. The Ultimate serves one DMA client at a time and pauses 2 s
+# after each disconnect, so only long-running commands (views, typing) open it.
+# There is no memory-read command, so reads always use HTTP.
+
+DMA_WRITE, DMA_IDENTIFY, DMA_AUTH = 0xFF06, 0xFF0E, 0xFF1F
+_dma = None  # open DmaLink, False = unavailable, None = not tried
+
+
+class DmaLink:
+    def __init__(self):
+        self.s = socket.create_connection((HOST, 64), timeout=0.5)
+        self.s.settimeout(1.0)
+        self._send(DMA_AUTH, password().encode())
+        if self._recv(1) != b"\x01":
+            raise OSError("DMA password rejected")
+        self.s.settimeout(3.0)
+        self.ident = self.identify()
+
+    def _send(self, cmd, payload=b""):
+        self.s.sendall(struct.pack("<HH", cmd, len(payload)) + payload)
+
+    def _recv(self, n):
+        buf = b""
+        while len(buf) < n:
+            d = self.s.recv(n - len(buf))
+            if not d:
+                raise OSError("DMA connection closed")
+            buf += d
+        return buf
+
+    def identify(self):
+        self._send(DMA_IDENTIFY)
+        return self._recv(self._recv(1)[0]).decode(errors="replace")
+
+    def write(self, addr, data):
+        for i in range(0, len(data), 4096):
+            self._send(DMA_WRITE, struct.pack("<H", (addr + i) & 0xFFFF) + data[i:i + 4096])
+        self.identify()  # round trip as a fence: the write is done when we return
+
+
+def dma_open():
+    """Open a DMA session if the service is enabled; otherwise everything stays on HTTP.
+    Disable with C64_DMA=off or 'dma = off' in the config."""
+    global _dma
+    if _dma is None:
+        if os.environ.get("C64_DMA", CONFIG.get("dma", "auto")).lower() in ("0", "off", "no", "false"):
+            _dma = False
+        else:
+            try:
+                _dma = DmaLink()
+            except OSError:
+                _dma = False
+    return _dma or None
+
+
+def transport():
+    return "DMA" if _dma else "HTTP"
+
+
 def poke(addr, data: bytes):
+    global _dma
+    if _dma:
+        try:
+            _dma.write(addr, data)
+            return
+        except OSError:
+            _dma = False  # fall back to HTTP for the rest of this session
     if len(data) <= 128:
         api("PUT", "/machine:writemem", {"address": f"{addr:04X}", "data": data.hex()})
     else:
@@ -190,6 +259,8 @@ def type_bytes(codes):
 def cmd_type(args):
     text = " ".join(args).replace("\\n", "\n")
     codes = [c for c in (petscii(ch) for ch in text) if c is not None]
+    if len(codes) > 20:
+        dma_open()
     type_bytes(codes)
 
 
@@ -302,16 +373,38 @@ KEYMAP = {"\r": 0x0D, "\n": 0x0D, "\x7f": 0x14, "\x1b[A": 0x91, "\x1b[B": 0x11,
           "\x1bOP": 0x85, "\x1bOQ": 0x89, "\x1bOR": 0x86, "\x1bOS": 0x8A}
 
 
-# One-shot STOP hook at $02A7: LDA #$7F; STA $91; restore ISTOP ($0328) to $F6ED; JMP $F6ED
-STOP_HOOK = bytes.fromhex("a97f8591a9ed8d2803a9f68d29034cedf6")
+# RUN/STOP isn't in the keyboard buffer, and $91 is overwritten by the next IRQ. So we
+# point the KERNAL STOP vector ($0328) at a one-shot routine in free RAM ($02A7):
+#   LDA #$7F; STA $91; restore the vector; JMP <original vector>
+# It fires the next time anything calls STOP (BASIC does between statements).
+HOOK = 0x02A7
+
+
+def stop_hook(orig):
+    lo, hi = orig & 0xFF, orig >> 8
+    return bytes([0xA9, 0x7F, 0x85, 0x91, 0xA9, lo, 0x8D, 0x28, 0x03,
+                  0xA9, hi, 0x8D, 0x29, 0x03, 0x4C, lo, hi])
+
+
+def set_stop_vector(addr):
+    api("PUT", "/machine:pause")  # both bytes at once, so the CPU never sees half a vector
+    poke(0x0328, bytes([addr & 0xFF, addr >> 8]))
+    api("PUT", "/machine:resume")
 
 
 def run_stop():
-    """Press RUN/STOP: the KERNAL STOP vector reports the key once, then restores itself."""
-    poke(0x02A7, STOP_HOOK)
-    api("PUT", "/machine:pause")
-    poke(0x0328, bytes([0xA7, 0x02]))
-    api("PUT", "/machine:resume")
+    """Press RUN/STOP. Respects a program's own STOP vector (e.g. one that disables RUN/STOP)."""
+    v = peek(0x0328, 2)
+    orig = v[0] | (v[1] << 8)
+    if orig == HOOK:  # left armed by an older version of this tool
+        orig = 0xF6ED
+    poke(HOOK, stop_hook(orig))
+    set_stop_vector(HOOK)
+    # Nothing calls STOP at the READY prompt. If the hook hasn't fired, disarm it, or the
+    # next RUN would break at once (and the STOP routine would eat typed keys).
+    time.sleep(0.15)
+    if peek(0x0328, 2) == bytes([HOOK & 0xFF, HOOK >> 8]):
+        set_stop_vector(orig)
 
 
 def parse_keys(keys, pending):
@@ -349,6 +442,7 @@ def bg(c):
 
 def cmd_tview(args):
     """Text-mode remote desktop: polls screen + color RAM over HTTP. Works over Wi-Fi."""
+    dma_open()
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     out = sys.stdout
@@ -394,7 +488,7 @@ def cmd_tview(args):
             frames += 1
             if now - fps_t >= 1.0:
                 fps, frames, fps_t = frames / (now - fps_t), 0, now
-            lines.append(f"\x1b[2m c64 tview  {HOST}  {fps:4.1f} fps  Esc = RUN/STOP  Ctrl-] quits\x1b[0m\x1b[K")
+            lines.append(f"\x1b[2m c64 tview  {HOST}  {fps:4.1f} fps  keys: {transport()}  Esc = RUN/STOP  Ctrl-] quits\x1b[0m\x1b[K")
             out.write("".join(lines))
             out.flush()
     finally:
@@ -716,6 +810,7 @@ def cmd_pview(args):
     """Pixel screen over Wi-Fi via the software VIC; keys go to the C64. Ctrl-] quits."""
     vic = SoftVIC()
     vic.grab()  # fail early (e.g. no char ROM) before touching the terminal
+    dma_open()
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     out = sys.stdout.buffer
@@ -745,13 +840,66 @@ def cmd_pview(args):
             now = time.monotonic()
             if now - fps_t >= 1.0:
                 fps, frames, fps_t = frames / (now - fps_t), 0, now
-            out.write(f"\x1b[{trows};1H\x1b[2m c64 pview  {HOST}  {fps:4.1f} fps  "
+            out.write(f"\x1b[{trows};1H\x1b[2m c64 pview  {HOST}  {fps:4.1f} fps  keys: {transport()}  "
                       f"Esc = RUN/STOP  Ctrl-] quits\x1b[0m\x1b[K".encode())
             out.flush()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         out.write(b"\x1b_Ga=d,d=I,i=64\x1b\\\x1b[?25h\x1b[?1049l")
         out.flush()
+
+
+# ---------- discovery via the Ultimate ident service (UDP 64) ----------
+
+def discover(timeout=1.5):
+    """Ask every host in the local /24 (broadcasts don't reach the C64 Ultimate over Wi-Fi)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.connect(("192.0.2.1", 9))  # no packet is sent; just picks the outgoing interface
+    prefix = s.getsockname()[0].rsplit(".", 1)[0]
+    s.close()
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.settimeout(0.2)
+    for h in range(1, 255):
+        try:
+            u.sendto(b"json", (f"{prefix}.{h}", 64))
+        except OSError:
+            pass
+    found, end = {}, time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            d, a = u.recvfrom(4096)
+            j = json.loads(d)
+            if "product" in j:
+                found[a[0]] = j
+        except (socket.timeout, ValueError):
+            pass
+    return found
+
+
+def cmd_find(args):
+    found = discover()
+    if not found:
+        sys.exit("c64: no Ultimate found (is 'Ultimate Ident Service' enabled in Network Services?)")
+    for ip, j in sorted(found.items()):
+        lock = "  (password)" if j.get("password_protected") else ""
+        print(f"{ip:<16} {j['product']:<30} {j.get('hostname', '')}{lock}")
+    if "--save" in args:
+        if len(found) > 1:
+            sys.exit("c64: more than one found; put 'host = <ip>' in the config yourself")
+        ip = next(iter(found))
+        lines = open(CONFIG_FILE).read().splitlines() if os.path.exists(CONFIG_FILE) else []
+        lines = [l for l in lines if not l.strip().lower().startswith("host")]
+        os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+        open(CONFIG_FILE, "w").write("\n".join([f"host = {ip}"] + lines) + "\n")
+        print(f"saved host = {ip} to {CONFIG_FILE}")
+
+
+def cmd_info(args):
+    show(api("GET", "/info"))
+    if dma_open():
+        print(f"DMA service: on ({_dma.ident}), used for writes in views and typing")
+    else:
+        print("DMA service: off or unreachable (everything uses HTTP; that's fine)")
 
 
 # ---------- other commands ----------
@@ -811,7 +959,8 @@ def need(n, usage):
 
 
 COMMANDS = {
-    "info":    (lambda a: show(api("GET", "/info")), "info", "machine and firmware info"),
+    "info":    (cmd_info, "info", "machine and firmware info, DMA service status"),
+    "find":    (cmd_find, "find [--save]", "find Ultimates on the local network (--save: store as host)"),
     "drives":  (lambda a: show(api("GET", "/drives")), "drives", "drive status"),
     "run":     (need(1, "run FILE.prg")(lambda a: api("POST", "/runners:run_prg", data=readfile(a[0]))), "run FILE.prg", "upload a PRG, load and RUN it"),
     "load":    (need(1, "load FILE.prg")(lambda a: api("POST", "/runners:load_prg", data=readfile(a[0]))), "load FILE.prg", "upload a PRG and load it (no RUN)"),
@@ -841,16 +990,23 @@ COMMANDS = {
 
 
 def main():
+    global HOST, API
     if len(sys.argv) < 2 or sys.argv[1] in ("help", "-h", "--help"):
         print(f"c64 - remote control for the C64 Ultimate at {HOST or '(no host set)'}\n")
         for name, (_, usage, desc) in COMMANDS.items():
             print(f"  c64 {usage:<30} {desc}")
         return
     name, args = sys.argv[1], sys.argv[2:]
-    if not HOST:
-        sys.exit(f"c64: no host set. Set C64_HOST or put 'host = <ip>' in {CONFIG_FILE}")
     if name not in COMMANDS:
         sys.exit(f"c64: unknown command '{name}' (try c64 help)")
+    if not HOST and name != "find":
+        found = discover()
+        if len(found) != 1:
+            sys.exit(f"c64: no host set and {'no' if not found else 'more than one'} Ultimate found. "
+                     f"Set C64_HOST or put 'host = <ip>' in {CONFIG_FILE} (c64 find --save does it)")
+        HOST = next(iter(found))
+        API = f"http://{HOST}/v1"
+        print(f"c64: found an Ultimate at {HOST} (c64 find --save remembers it)", file=sys.stderr)
     COMMANDS[name][0](args)
 
 
