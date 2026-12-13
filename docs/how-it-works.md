@@ -16,7 +16,11 @@ DMA service (TCP port 64) and its ident service (UDP port 64). Everything here w
   Each 780-byte UDP packet has a 12-byte header (sequence, frame, line with bit 15 set on the last packet of a
   frame, 384 pixels per line, 4 lines per packet, 4 bits per pixel, encoding 0) and then 4 lines of 4-bit color
   indexes, low nibble = left pixel. 68 packets make a 384×272 frame, about 2.5 MB/s.
-  On macOS, the firewall must let the stream in: turn off "Block all incoming connections" and allow incoming
+- **The audio stream** (`/v1/streams/audio:start`, UDP port 11001) works the same way: 770-byte packets, a 2-byte
+  sequence number, then 192 stereo frames of signed 16-bit little-endian PCM at the C64's rate (PAL 47,983 Hz),
+  about 250 packets and 185 KB per second, uncompressed. `c64 view` pipes the PCM into `ffplay -nodisp` with
+  non-blocking writes, so a stalled player drops sound but never freezes the picture.
+  On macOS, the firewall must let the streams in: turn off "Block all incoming connections" and allow incoming
   connections for Homebrew's `Python.app` (allowing `python3` alone is not enough).
 
 ## pview: a software VIC-II

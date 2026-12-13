@@ -11,7 +11,7 @@ Configuration (environment variables win over the config file):
       password = secret            (or)   password_file = ~/c64/passwd
 Run `c64 help` for commands.
 """
-import base64, glob, json, os, shlex, subprocess, select, socket, struct, sys, termios, time, tty, zlib, fcntl
+import base64, glob, json, os, shlex, shutil, subprocess, select, socket, struct, sys, termios, time, tty, zlib, fcntl
 import urllib.request, urllib.parse, urllib.error
 
 CONFIG_FILE = os.path.expanduser(os.environ.get("C64_CONFIG", "~/.config/c64ctl/config"))
@@ -537,9 +537,61 @@ def cmd_tview(args):
         out.flush()
 
 
+class AudioStream:
+    """The Ultimate's audio stream: 770-byte UDP packets, a 2-byte sequence number and then
+    192 stereo frames of signed 16-bit little-endian PCM at the C64's rate (PAL 47,983 Hz).
+    Played by piping the raw PCM into ffplay."""
+    PORT = 11001
+    PLAYER = ["ffplay", "-hide_banner", "-loglevel", "error", "-nodisp", "-nostats",
+              "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0",
+              "-f", "s16le", "-ar", "48000", "-ch_layout", "stereo", "-i", "pipe:0"]
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        self.sock.bind(("0.0.0.0", self.PORT))
+        self.sock.setblocking(False)
+        self.player = subprocess.Popen(self.PLAYER, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True)
+        os.set_blocking(self.player.stdin.fileno(), False)
+        self.packets = 0
+
+    def start(self):
+        api("PUT", "/streams/audio:start", {"ip": f"{local_ip()}:{self.PORT}"})
+
+    def pump(self):
+        """Move every waiting packet to the player. A full pipe drops audio, never blocks the picture."""
+        fd = self.player.stdin.fileno()
+        try:
+            while True:
+                pkt = self.sock.recv(2048)
+                if len(pkt) > 2:
+                    self.packets += 1
+                    try:
+                        os.write(fd, pkt[2:])
+                    except BlockingIOError:
+                        pass
+        except BlockingIOError:
+            pass
+
+    def close(self):
+        try:
+            api("PUT", "/streams/audio:stop")
+        except SystemExit:
+            pass
+        self.sock.close()
+        try:
+            self.player.stdin.close()
+        except OSError:
+            pass
+        self.player.terminate()
+
+
 def cmd_view(args):
-    """Live C64 screen in kitty; typed keys go to the C64 keyboard buffer. Ctrl-] quits.
-    Falls back to pview (software VIC) when the stream doesn't come, e.g. on Wi-Fi only."""
+    """Live C64 screen in kitty with sound; typed keys go to the C64 keyboard buffer. Ctrl-] quits.
+    --mute: no sound. Falls back to pview (software VIC) when the stream doesn't come, e.g. on Wi-Fi only."""
+    mute = "--mute" in args or "-m" in args
+    args = [a for a in args if a not in ("--mute", "-m")]
     vs = VideoStream()
     try:
         vs.start()
@@ -552,6 +604,21 @@ def cmd_view(args):
         time.sleep(1)
         return cmd_pview(args)
     vs.sock.settimeout(None)
+    au = None
+    sound = "muted"
+    if not mute:
+        if not shutil.which("ffplay"):
+            sound = "no sound (install ffmpeg for ffplay)"
+        else:
+            try:
+                au = AudioStream()
+                au.start()
+                sound = "\u266a"
+            except (SystemExit, OSError) as e:
+                if au:
+                    au.close()
+                au = None
+                sound = "no sound"
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     out = sys.stdout.buffer
@@ -565,10 +632,15 @@ def cmd_view(args):
     fps = ""
     try:
         while True:
-            r, _, _ = select.select([vs.sock, fd], [], [], 2.0)
+            socks = [vs.sock, fd] + ([au.sock] if au else [])
+            r, _, _ = select.select(socks, [], [], 2.0)
             if not r:
-                vs.start()  # nudge the stream if it went quiet
+                vs.start()  # nudge the streams if they went quiet
+                if au:
+                    au.start()
                 continue
+            if au and au.sock in r:
+                au.pump()
             if fd in r:
                 keys = os.read(fd, 64).decode(errors="ignore")
                 if "\x1d" in keys:  # Ctrl-]
@@ -598,13 +670,15 @@ def cmd_view(args):
                     w, h = vs.width, len(rows)
                     nc, nrows, trows, x0 = fit_cells(w, h)
                     out.write(f"\x1b[1;{x0}H".encode() + kitty_image(rows_to_rgb(rows), w, h, nc, nrows))
-                    out.write(f"\x1b[{trows};1H\x1b[2m c64 view  {HOST}  {fps}  Ctrl-] quits\x1b[0m\x1b[K".encode())
+                    out.write(f"\x1b[{trows};1H\x1b[2m c64 view  {HOST}  {fps}  {sound}  Ctrl-] quits\x1b[0m\x1b[K".encode())
                     out.flush()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         out.write(b"\x1b_Ga=d,d=I,i=64\x1b\\\x1b[?25h\x1b[?1049l")
         out.flush()
         vs.stop()
+        if au:
+            au.close()
 
 
 # ---------- software VIC: rebuild the picture from memory (pview) ----------
@@ -1154,7 +1228,7 @@ COMMANDS = {
     "poke":    (need(2, "poke ADDR BYTE...")(cmd_poke), "poke ADDR BYTE...", "write hex bytes to memory"),
     "screen":  (cmd_screen, "screen", "print the text screen"),
     "type":    (need(1, "type TEXT")(cmd_type), "type TEXT", "type into the keyboard buffer (\\n = RETURN)"),
-    "view":    (cmd_view, "view", "live 50 fps screen via the video stream (Ethernet), else pview"),
+    "view":    (cmd_view, "view [--mute]", "live 50 fps screen with sound via the streams (Ethernet), else pview"),
     "tview":   (cmd_tview, "tview", "text-mode remote desktop over Wi-Fi (Ctrl-] quits)"),
     "pview":   (cmd_pview, "pview", "pixel screen over Wi-Fi via a software VIC (Esc = RUN/STOP)"),
     "pshot":   (cmd_pshot, "pshot [FILE.png]", "screenshot via the software VIC (works over Wi-Fi)"),
