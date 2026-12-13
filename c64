@@ -1,0 +1,561 @@
+#!/opt/homebrew/bin/python3
+"""c64 - remote control for the Commodore 64 Ultimate over its REST API.
+
+https://github.com/M64GitHub/c64ctl  (MIT)
+
+Configuration (environment variables win over the config file):
+  C64_HOST, C64_PASSWORD
+  ~/.config/c64ctl/config with lines like:
+      host = 192.168.1.64
+      password = secret            (or)   password_file = ~/c64/passwd
+Run `c64 help` for commands.
+"""
+import base64, json, os, select, socket, struct, sys, termios, time, tty, zlib, fcntl
+import urllib.request, urllib.parse, urllib.error
+
+CONFIG_FILE = os.path.expanduser(os.environ.get("C64_CONFIG", "~/.config/c64ctl/config"))
+
+
+def load_config():
+    cfg = {}
+    if os.path.exists(CONFIG_FILE):
+        for line in open(CONFIG_FILE):
+            line = line.split("#", 1)[0].strip()
+            if "=" in line:
+                k, v = line.split("=", 1)
+                cfg[k.strip().lower()] = v.strip()
+    return cfg
+
+
+CONFIG = load_config()
+HOST = os.environ.get("C64_HOST") or CONFIG.get("host") or ""
+API = f"http://{HOST}/v1"
+
+# Colodore-ish C64 palette
+PALETTE = [
+    (0x00, 0x00, 0x00), (0xFF, 0xFF, 0xFF), (0x96, 0x28, 0x2E), (0x5B, 0xD6, 0xCE),
+    (0x9F, 0x2D, 0xAD), (0x41, 0xB9, 0x36), (0x27, 0x24, 0xC4), (0xEF, 0xF3, 0x47),
+    (0x9F, 0x48, 0x15), (0x5E, 0x35, 0x00), (0xDA, 0x5F, 0x66), (0x47, 0x47, 0x47),
+    (0x78, 0x78, 0x78), (0x91, 0xFF, 0x84), (0x68, 0x64, 0xFF), (0xAE, 0xAE, 0xAE),
+]
+
+
+def password():
+    pw = os.environ.get("C64_PASSWORD") or CONFIG.get("password")
+    if pw is None and CONFIG.get("password_file"):
+        pw = open(os.path.expanduser(CONFIG["password_file"])).read().strip()
+    return pw or ""
+
+
+def api(method, path, params=None, data=None, raw=False):
+    url = API + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params, safe=":/")
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("X-Password", password())
+    if data is not None:
+        req.add_header("Content-Type", "application/octet-stream")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            body = r.read()
+    except urllib.error.HTTPError as e:
+        body = e.read()
+        try:
+            msg = json.loads(body).get("errors")
+        except Exception:
+            msg = body[:200]
+        sys.exit(f"c64: HTTP {e.code} on {path}: {msg}")
+    except urllib.error.URLError as e:
+        sys.exit(f"c64: cannot reach {HOST}: {e.reason}")
+    if raw:
+        return body
+    try:
+        j = json.loads(body)
+    except Exception:
+        return body
+    if j.get("errors"):
+        sys.exit(f"c64: {path}: {j['errors']}")
+    return j
+
+
+def show(j):
+    if isinstance(j, dict):
+        j = {k: v for k, v in j.items() if k != "errors"}
+        if j:
+            print(json.dumps(j, indent=2))
+
+
+def hexaddr(s):
+    s = s.lower().lstrip("$")
+    return int(s[2:], 16) if s.startswith("0x") else int(s, 16)
+
+
+def peek(addr, length=1):
+    return api("GET", "/machine:readmem", {"address": f"{addr:04X}", "length": length}, raw=True)
+
+
+def poke(addr, data: bytes):
+    if len(data) <= 128:
+        api("PUT", "/machine:writemem", {"address": f"{addr:04X}", "data": data.hex()})
+    else:
+        api("POST", "/machine:writemem", {"address": f"{addr:04X}"}, data=data)
+
+
+def readfile(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+# ---------- text screen ----------
+
+def screen_addr():
+    dd00, d018 = peek(0xDD00)[0], peek(0xD018)[0]
+    bank = (3 - (dd00 & 3)) * 0x4000
+    return bank + ((d018 >> 4) & 0x0F) * 0x400
+
+
+def sc2char(c):
+    rev = c & 0x80
+    c &= 0x7F
+    if c == 0:
+        ch = "@"
+    elif c < 27:
+        ch = chr(c + 64)
+    elif c < 32:
+        ch = "[£]↑←"[c - 27]
+    elif c < 64:
+        ch = chr(c)
+    elif c == 64 or c == 67:
+        ch = "─"
+    elif c == 93 or c == 66:
+        ch = "│"
+    elif c == 96:
+        ch = " "
+    elif c == 81 or c == 87:
+        ch = "●"
+    elif c == 102 or c == 94:
+        ch = "▒"
+    elif c == 97:
+        ch = "▌"
+    elif c == 98:
+        ch = "▄"
+    elif c == 99:
+        ch = "▔"
+    elif c == 117:
+        ch = "▌"
+    elif c == 103:
+        ch = "▕"
+    elif c == 111:
+        ch = "▁"
+    else:
+        ch = "·"
+    return f"\x1b[7m{ch}\x1b[27m" if rev else ch
+
+
+def cmd_screen(args):
+    data = peek(screen_addr(), 1000)
+    border = "+" + "-" * 40 + "+"
+    print(border)
+    for row in range(25):
+        print("|" + "".join(sc2char(c) for c in data[row * 40:(row + 1) * 40]) + "|")
+    print(border)
+
+
+# ---------- typing into the keyboard buffer ----------
+
+def petscii(ch):
+    if ch == "\n":
+        return 0x0D
+    o = ord(ch)
+    if 0x61 <= o <= 0x7A:  # lowercase -> unshifted letters (uppercase on screen)
+        return o - 0x20
+    if 0x41 <= o <= 0x5A:  # uppercase -> shifted letters
+        return o + 0x80
+    if 0x20 <= o <= 0x40 or o in (0x5B, 0x5D):
+        return o
+    return None
+
+
+def type_bytes(codes):
+    for i in range(0, len(codes), 10):
+        chunk = codes[i:i + 10]
+        for _ in range(200):  # wait until the buffer is empty
+            if peek(0xC6)[0] == 0:
+                break
+            time.sleep(0.02)
+        poke(0x0277, bytes(chunk))
+        poke(0x00C6, bytes([len(chunk)]))
+
+
+def cmd_type(args):
+    text = " ".join(args).replace("\\n", "\n")
+    codes = [c for c in (petscii(ch) for ch in text) if c is not None]
+    type_bytes(codes)
+
+
+# ---------- video stream ----------
+
+def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.connect((HOST, 80))
+    ip = s.getsockname()[0]
+    s.close()
+    return ip
+
+
+class VideoStream:
+    PORT = 11000
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        self.sock.bind(("0.0.0.0", self.PORT))
+        self.width = 384
+        self.lines = {}
+
+    def start(self):
+        api("PUT", "/streams/video:start", {"ip": f"{local_ip()}:{self.PORT}"})
+
+    def stop(self):
+        try:
+            api("PUT", "/streams/video:stop")
+        except SystemExit:
+            pass
+
+    def feed(self, pkt):
+        """Feed one packet; returns a finished frame (list of rows of color indices) or None."""
+        if len(pkt) < 12:
+            return None
+        seq, frame, line, width, lpp, bpp, enc = struct.unpack_from("<HHHHBBH", pkt)
+        last = line & 0x8000
+        line &= 0x7FFF
+        self.width = width
+        payload = pkt[12:]
+        bpl = width * bpp // 8
+        for i in range(lpp):
+            self.lines[line + i] = payload[i * bpl:(i + 1) * bpl]
+        if last:
+            n = max(self.lines) + 1 if self.lines else 0
+            rows = [self.lines.get(y, bytes(bpl)) for y in range(n)]
+            self.lines = {}
+            return rows
+        return None
+
+    def frame(self, timeout=3.0):
+        self.sock.settimeout(timeout)
+        while True:
+            f = self.feed(self.sock.recv(2048))
+            if f is not None:
+                return f
+
+
+RGB_LUT = [bytes(PALETTE[b & 15] + PALETTE[b >> 4]) for b in range(256)]
+
+
+def rows_to_rgb(rows):
+    return b"".join(b"".join(RGB_LUT[b] for b in row) for row in rows)
+
+
+def write_png(path, w, h, rgb):
+    raw = b"".join(b"\x00" + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def cmd_shot(args):
+    path = args[0] if args else "c64.png"
+    vs = VideoStream()
+    vs.start()
+    try:
+        vs.frame()  # skip a possibly partial first frame
+        rows = vs.frame()
+    except socket.timeout:
+        sys.exit("c64: no video packets arrived (firewall? check System Settings > Network > Firewall)")
+    finally:
+        vs.stop()
+    w, h = vs.width, len(rows)
+    write_png(path, w, h, rows_to_rgb(rows))
+    print(f"{path}: {w}x{h}")
+
+
+def kitty_image(rgb, w, h, cols, rows):
+    data = base64.standard_b64encode(zlib.compress(rgb, 1))
+    out = []
+    first = True
+    for i in range(0, len(data), 4096):
+        chunk = data[i:i + 4096]
+        more = 1 if i + 4096 < len(data) else 0
+        if first:
+            out.append(f"\x1b_Ga=T,f=24,o=z,s={w},v={h},i=64,p=1,q=2,c={cols},r={rows},C=1,m={more};".encode()
+                       + chunk + b"\x1b\\")
+            first = False
+        else:
+            out.append(f"\x1b_Gm={more};".encode() + chunk + b"\x1b\\")
+    return b"".join(out)
+
+
+KEYMAP = {"\r": 0x0D, "\n": 0x0D, "\x7f": 0x14, "\x1b[A": 0x91, "\x1b[B": 0x11,
+          "\x1b[C": 0x1D, "\x1b[D": 0x9D, "\x1b[H": 0x13, "\x1b[3~": 0x14,
+          "\x1bOP": 0x85, "\x1bOQ": 0x89, "\x1bOR": 0x86, "\x1bOS": 0x8A}
+
+
+# One-shot STOP hook at $02A7: LDA #$7F; STA $91; restore ISTOP ($0328) to $F6ED; JMP $F6ED
+STOP_HOOK = bytes.fromhex("a97f8591a9ed8d2803a9f68d29034cedf6")
+
+
+def run_stop():
+    """Press RUN/STOP: the KERNAL STOP vector reports the key once, then restores itself."""
+    poke(0x02A7, STOP_HOOK)
+    api("PUT", "/machine:pause")
+    poke(0x0328, bytes([0xA7, 0x02]))
+    api("PUT", "/machine:resume")
+
+
+def parse_keys(keys, pending):
+    if keys == "\x1b":  # lone Esc = RUN/STOP
+        run_stop()
+        return
+    i = 0
+    while i < len(keys):
+        for seq in sorted(KEYMAP, key=len, reverse=True):
+            if keys.startswith(seq, i):
+                pending.append(KEYMAP[seq])
+                i += len(seq)
+                break
+        else:
+            c = petscii(keys[i])
+            if c is not None:
+                pending.append(c)
+            i += 1
+
+
+def flush_keys(pending):
+    if pending and peek(0xC6)[0] == 0:
+        poke(0x0277, bytes(pending[:10]))
+        poke(0x00C6, bytes([len(pending[:10])]))
+        del pending[:10]
+
+
+def fg(c):
+    return "\x1b[38;2;%d;%d;%dm" % PALETTE[c & 15]
+
+
+def bg(c):
+    return "\x1b[48;2;%d;%d;%dm" % PALETTE[c & 15]
+
+
+def cmd_tview(args):
+    """Text-mode remote desktop: polls screen + color RAM over HTTP. Works over Wi-Fi."""
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    out = sys.stdout
+    out.write("\x1b[?1049h\x1b[?25l\x1b[2J")
+    tty.setraw(fd)
+    pending = []
+    saddr, saddr_t = screen_addr(), time.monotonic()
+    frames, fps_t, fps = 0, time.monotonic(), 0.0
+    try:
+        while True:
+            r, _, _ = select.select([fd], [], [], 0)
+            if r:
+                keys = os.read(fd, 64).decode(errors="ignore")
+                if "\x1d" in keys:
+                    break
+                parse_keys(keys, pending)
+            flush_keys(pending)
+            now = time.monotonic()
+            if now - saddr_t > 1.0:
+                saddr, saddr_t = screen_addr(), now
+            scr = peek(saddr, 1000)
+            col = peek(0xD800, 1000)
+            regs = peek(0xD020, 2)
+            border, back = regs[0] & 15, regs[1] & 15
+            blank = bg(border) + " " * 48 + "\x1b[0m"
+            lines = ["\x1b[H", blank, "\r\n", blank, "\r\n"]
+            for row in range(25):
+                parts = [bg(border) + "    " + bg(back)]
+                cur = -1
+                for x in range(40):
+                    i = row * 40 + x
+                    c = col[i] & 15
+                    if c != cur:
+                        parts.append(fg(c))
+                        cur = c
+                    ch = sc2char(scr[i])
+                    if ch.startswith("\x1b[7m"):  # reverse: swap colours
+                        ch = bg(c) + fg(back) + ch[4:-5] + bg(back) + fg(c)
+                    parts.append(ch)
+                parts.append(bg(border) + "    \x1b[0m\r\n")
+                lines.append("".join(parts))
+            lines += [blank, "\r\n", blank, "\r\n"]
+            frames += 1
+            if now - fps_t >= 1.0:
+                fps, frames, fps_t = frames / (now - fps_t), 0, now
+            lines.append(f"\x1b[2m c64 tview  {HOST}  {fps:4.1f} fps  Esc = RUN/STOP  Ctrl-] quits\x1b[0m\x1b[K")
+            out.write("".join(lines))
+            out.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write("\x1b[?25h\x1b[?1049l")
+        out.flush()
+
+
+def cmd_view(args):
+    """Live C64 screen in kitty; typed keys go to the C64 keyboard buffer. Ctrl-] quits."""
+    vs = VideoStream()
+    vs.start()
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    out = sys.stdout.buffer
+    out.write(b"\x1b[?1049h\x1b[?25l\x1b[2J")
+    out.flush()
+    tty.setraw(fd)
+    pending = []
+    last_draw = 0.0
+    try:
+        while True:
+            r, _, _ = select.select([vs.sock, fd], [], [], 2.0)
+            if not r:
+                vs.start()  # nudge the stream if it went quiet
+                continue
+            if fd in r:
+                keys = os.read(fd, 64).decode(errors="ignore")
+                if "\x1d" in keys:  # Ctrl-]
+                    break
+                parse_keys(keys, pending)
+            flush_keys(pending)
+            if vs.sock in r:
+                rows = None
+                vs.sock.setblocking(False)
+                try:
+                    while True:  # drain the socket, keep only the newest frame
+                        f = vs.feed(vs.sock.recv(2048))
+                        if f is not None:
+                            rows = f
+                except BlockingIOError:
+                    pass
+                vs.sock.setblocking(True)
+                now = time.monotonic()
+                if rows and now - last_draw > 0.03:
+                    last_draw = now
+                    w, h = vs.width, len(rows)
+                    ws = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+                    tcols, trows, px, py = ws
+                    cw = px / tcols if px else 8
+                    ch = py / trows if py else 16
+                    scale = min(tcols * cw / w, (trows - 1) * ch / h)
+                    cols = max(1, int(w * scale / cw))
+                    nrows = max(1, int(h * scale / ch))
+                    out.write(b"\x1b[H" + kitty_image(rows_to_rgb(rows), w, h, cols, nrows))
+                    out.write(f"\x1b[{trows};1H\x1b[2m c64 view  {HOST}  Ctrl-] quits\x1b[0m".encode())
+                    out.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write(b"\x1b_Ga=d,d=I,i=64\x1b\\\x1b[?25h\x1b[?1049l")
+        out.flush()
+        vs.stop()
+
+
+# ---------- other commands ----------
+
+def cmd_peek(args):
+    addr = hexaddr(args[0])
+    n = int(args[1], 0) if len(args) > 1 else 1
+    data = peek(addr, n)
+    for off in range(0, len(data), 16):
+        row = data[off:off + 16]
+        asc = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
+        print(f"{addr + off:04X}: {row.hex(' '):<47}  {asc}")
+
+
+def cmd_poke(args):
+    addr = hexaddr(args[0])
+    data = bytes(int(x.lstrip("$"), 16) for x in args[1:])
+    poke(addr, data)
+
+
+def cmd_config(args):
+    if not args:
+        for c in api("GET", "/configs")["categories"]:
+            print(c)
+    elif len(args) == 1:
+        show(api("GET", "/configs/" + urllib.parse.quote(args[0])))
+    elif len(args) == 2:
+        show(api("GET", "/configs/" + urllib.parse.quote(args[0]) + "/" + urllib.parse.quote(args[1])))
+    else:
+        api("PUT", "/configs/" + urllib.parse.quote(args[0]) + "/" + urllib.parse.quote(args[1]),
+            {"value": args[2]})
+        print("set (not saved to flash; run `c64 save` to keep it)")
+
+
+def cmd_sid(args):
+    params = {"songnr": args[1]} if len(args) > 1 else None
+    api("POST", "/runners:sidplay", params, data=readfile(args[0]))
+
+
+def cmd_mount(args):
+    path = args[0]
+    drive = args[1] if len(args) > 1 else "a"
+    ext = os.path.splitext(path)[1].lstrip(".").lower() or "d64"
+    api("POST", f"/drives/{drive}:mount", {"type": ext, "mode": "readwrite"}, data=readfile(path))
+
+
+def need(n, usage):
+    def deco(f):
+        def g(args):
+            if len(args) < n:
+                sys.exit("usage: c64 " + usage)
+            return f(args)
+        g.usage = usage
+        g.doc = f.__doc__
+        return g
+    return deco
+
+
+COMMANDS = {
+    "info":    (lambda a: show(api("GET", "/info")), "info", "machine and firmware info"),
+    "drives":  (lambda a: show(api("GET", "/drives")), "drives", "drive status"),
+    "run":     (need(1, "run FILE.prg")(lambda a: api("POST", "/runners:run_prg", data=readfile(a[0]))), "run FILE.prg", "upload a PRG, load and RUN it"),
+    "load":    (need(1, "load FILE.prg")(lambda a: api("POST", "/runners:load_prg", data=readfile(a[0]))), "load FILE.prg", "upload a PRG and load it (no RUN)"),
+    "crt":     (need(1, "crt FILE.crt")(lambda a: api("POST", "/runners:run_crt", data=readfile(a[0]))), "crt FILE.crt", "start a cartridge image"),
+    "sid":     (need(1, "sid FILE.sid [SONG]")(cmd_sid), "sid FILE.sid [SONG]", "play a SID tune"),
+    "mod":     (need(1, "mod FILE.mod")(lambda a: api("POST", "/runners:modplay", data=readfile(a[0]))), "mod FILE.mod", "play an Amiga MOD"),
+    "mount":   (need(1, "mount FILE.d64 [a|b]")(cmd_mount), "mount FILE.d64 [a|b]", "mount a disk image"),
+    "unmount": (lambda a: api("PUT", f"/drives/{a[0] if a else 'a'}:remove"), "unmount [a|b]", "remove the disk image"),
+    "peek":    (need(1, "peek ADDR [LEN]")(cmd_peek), "peek ADDR [LEN]", "hexdump memory (hex address)"),
+    "poke":    (need(2, "poke ADDR BYTE...")(cmd_poke), "poke ADDR BYTE...", "write hex bytes to memory"),
+    "screen":  (cmd_screen, "screen", "print the text screen"),
+    "type":    (need(1, "type TEXT")(cmd_type), "type TEXT", "type into the keyboard buffer (\\n = RETURN)"),
+    "view":    (cmd_view, "view", "live screen in kitty, keys go to the C64 (Ctrl-] quits)"),
+    "tview":   (cmd_tview, "tview", "text-mode remote desktop over Wi-Fi (Ctrl-] quits)"),
+    "shot":    (cmd_shot, "shot [FILE.png]", "save a screenshot from the video stream"),
+    "config":  (cmd_config, "config [CAT [ITEM [VALUE]]]", "read or set config"),
+    "save":    (lambda a: api("PUT", "/configs:save_to_flash"), "save", "save config to flash"),
+    "stop":    (lambda a: run_stop(), "stop", "press RUN/STOP (Esc in tview/view)"),
+    "reset":   (lambda a: api("PUT", "/machine:reset"), "reset", "reset the C64"),
+    "reboot":  (lambda a: api("PUT", "/machine:reboot"), "reboot", "reboot the whole Ultimate"),
+    "pause":   (lambda a: api("PUT", "/machine:pause"), "pause", "freeze the CPU"),
+    "resume":  (lambda a: api("PUT", "/machine:resume"), "resume", "unfreeze the CPU"),
+    "menu":    (lambda a: api("PUT", "/machine:menu_button"), "menu", "press the Ultimate menu button"),
+}
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("help", "-h", "--help"):
+        print(f"c64 - remote control for the C64 Ultimate at {HOST or '(no host set)'}\n")
+        for name, (_, usage, desc) in COMMANDS.items():
+            print(f"  c64 {usage:<30} {desc}")
+        return
+    name, args = sys.argv[1], sys.argv[2:]
+    if not HOST:
+        sys.exit(f"c64: no host set. Set C64_HOST or put 'host = <ip>' in {CONFIG_FILE}")
+    if name not in COMMANDS:
+        sys.exit(f"c64: unknown command '{name}' (try c64 help)")
+    COMMANDS[name][0](args)
+
+
+if __name__ == "__main__":
+    main()

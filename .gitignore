@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.png
+passwd
+config
+.DS_Store
