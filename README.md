@@ -110,6 +110,16 @@ vim.api.nvim_create_autocmd("FileType", { pattern = { "asm", "64tass" }, callbac
 end })
 ```
 
+### Example: m64demo
+
+[examples/m64demo](examples/m64demo): the M64 logo in PETSCII quarter blocks with a color glint, a 10 PRINT
+maze with a color wave, rainbow text and a snake of 8 multicolor sprites on a Lissajous path. The knobs at the
+top of `m64demo.asm` (border, colors, sprite speed) are made for live editing with `c64 watch`.
+`gen_data.py` turns a pixel-art PNG into the PETSCII data, looking up the quarter-block characters in the real
+character ROM.
+
+![m64demo running on a C64 Ultimate, captured with c64 pshot](docs/m64demo.png)
+
 ## How some of it works
 
 - **`tview`** polls screen RAM (bank and address from `$DD00`/`$D018`), color RAM `$D800` and `$D020`/`$D021`
