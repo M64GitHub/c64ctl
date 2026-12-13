@@ -34,11 +34,16 @@ $ c64 screen
 
    or with environment variables `C64_HOST` and `C64_PASSWORD`.
 
+   `pview`/`pshot` need the C64 character ROM (`chargen`, 4096 bytes). It's found automatically if
+   [VICE](https://vice-emu.sourceforge.io/) is installed; otherwise add `chargen = /path/to/chargen`.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `c64 tview` | text-mode remote desktop: the C64 screen in color in your terminal, keys go to the C64. **Esc** = RUN/STOP, **Ctrl-]** quits |
+| `c64 pview` | **pixel** remote desktop over Wi-Fi via a software VIC (kitty graphics protocol), keys go to the C64, Esc = RUN/STOP |
+| `c64 pshot [file.png]` | screenshot via the software VIC |
 | `c64 view` | full-pixel live screen via the Ultimate video stream (kitty graphics protocol) |
 | `c64 shot [file.png]` | screenshot from the video stream |
 | `c64 screen` | print the text screen once |
@@ -57,6 +62,14 @@ $ c64 screen
 - **`tview`** polls screen RAM (bank and address from `$DD00`/`$D018`), color RAM `$D800` and `$D020`/`$D021`
   over HTTP and draws it with truecolor ANSI. Around 13 fps over Wi-Fi. Text screens only: bitmaps, sprites
   and custom charsets don't show.
+- **`pview`** is a software VIC-II. The video stream doesn't work over Wi-Fi, but the REST API can read
+  memory, so it reads what the VIC reads and renders it on your machine: `$D000-$D01D` and `$D020-$D02E`
+  (skipping the collision registers `$D01E/$D01F`, which clear on read), color RAM, and only the parts of the
+  16K VIC bank in use (screen, charset or bitmap, sprite data) in one request. The Ultimate serves one HTTP
+  request at a time and closes each connection, so fewer requests = more fps: about 11 fps over Wi-Fi.
+  Renders text, multicolor text, ECM, hires and multicolor bitmap, all 8 sprites (expansion, multicolor,
+  priority), smooth scroll and 38/24 borders. It takes one snapshot of the registers per frame, so raster
+  splits, FLI, open borders and other mid-frame tricks don't show.
 - **Typing** writes PETSCII into the KERNAL keyboard buffer (`$0277`, count in `$C6`), 10 keys at a time.
 - **RUN/STOP** isn't in the keyboard buffer, and `$91` gets overwritten by the next IRQ. So `c64 stop`
   writes a one-shot routine to `$02A7`, pauses the CPU, points the KERNAL STOP vector (`$0328`) at it and
@@ -69,7 +82,7 @@ $ c64 screen
 ## Status
 
 Tested on a C64 Ultimate (firmware 1.1.0, Wi-Fi): `info`, `screen`, `tview`, `type`, `stop`, `peek`, `poke`,
-`pause`/`resume`, `config`. Written from the API docs but not yet tried: `run`, `load`, `crt`, `sid`, `mod`,
+`pause`/`resume`, `config`, `pview`/`pshot` (text, sprites, bitmap). Written from the API docs but not yet tried: `run`, `load`, `crt`, `sid`, `mod`,
 `mount`, `view`, `shot`.
 
 API reference: https://1541u-documentation.readthedocs.io/en/latest/api/api_calls.html

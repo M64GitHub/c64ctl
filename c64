@@ -10,7 +10,7 @@ Configuration (environment variables win over the config file):
       password = secret            (or)   password_file = ~/c64/passwd
 Run `c64 help` for commands.
 """
-import base64, json, os, select, socket, struct, sys, termios, time, tty, zlib, fcntl
+import base64, glob, json, os, select, socket, struct, sys, termios, time, tty, zlib, fcntl
 import urllib.request, urllib.parse, urllib.error
 
 CONFIG_FILE = os.path.expanduser(os.environ.get("C64_CONFIG", "~/.config/c64ctl/config"))
@@ -459,6 +459,301 @@ def cmd_view(args):
         vs.stop()
 
 
+# ---------- software VIC: rebuild the picture from memory (pview) ----------
+#
+# The video stream needs wired Ethernet. Over Wi-Fi we read what the VIC-II reads
+# (registers, color RAM, the parts of its 16K bank in use) and render it here.
+# One register snapshot per frame: raster splits, FLI, open borders etc. don't show.
+
+CHARGEN_PATTERNS = [
+    "/Applications/vice*/VICE.app/Contents/Resources/share/vice/C64/chargen-901225-01.bin",
+    "/Applications/VICE.app/Contents/Resources/share/vice/C64/chargen-901225-01.bin",
+    "/opt/homebrew/share/vice/C64/chargen-901225-01.bin",
+    "/usr/local/share/vice/C64/chargen-901225-01.bin",
+    "/usr/share/vice/C64/chargen-901225-01.bin",
+    "/usr/share/vice/C64/chargen",
+    "/usr/lib/vice/C64/chargen",
+    "~/.local/share/vice/C64/chargen*",
+]
+_chargen = None
+
+
+def chargen():
+    global _chargen
+    if _chargen is None:
+        paths = [CONFIG["chargen"]] if CONFIG.get("chargen") else []
+        for pat in CHARGEN_PATTERNS:
+            paths += sorted(glob.glob(os.path.expanduser(pat)))
+        for p in paths:
+            p = os.path.expanduser(p)
+            if os.path.isfile(p) and os.path.getsize(p) == 4096:
+                _chargen = open(p, "rb").read()
+                break
+        else:
+            sys.exit("c64: no C64 character ROM found. Install VICE, or set "
+                     f"'chargen = /path/to/chargen' (4096 bytes) in {CONFIG_FILE}")
+    return _chargen
+
+
+FW, FH = 384, 272      # frame size (PAL, like the Ultimate video stream)
+OX, OY = 32, 36        # top-left of the 320x200 display window in the frame
+# Pixel "classes": 0/1 = background, 2/3 = foreground (matters for sprite priority)
+HIRES_PAT = [bytes(((b >> (7 - i)) & 1) * 2 for i in range(8)) for b in range(256)]
+MC_PAT = [bytes((b >> (6 - (i & 6))) & 3 for i in range(8)) for b in range(256)]
+_ctables = {}
+
+
+def ctable(c0, c1, c2, c3):
+    """bytes.translate table mapping pixel class 0..3 to palette colors."""
+    k = (c0, c1, c2, c3)
+    t = _ctables.get(k)
+    if t is None:
+        t = _ctables[k] = bytes([c0, c1, c2, c3] + [0] * 252)
+    return t
+
+
+def render_vic(regs, colram, mem):
+    """regs: $D000-$D02E, colram: 1000 bytes, mem: the VIC's 16K view. Returns FW*FH palette indices."""
+    d011, d016, d018 = regs[0x11], regs[0x16], regs[0x18]
+    border = regs[0x20] & 15
+    bgc = [regs[0x21 + i] & 15 for i in range(4)]
+    frame = bytearray([border]) * (FW * FH)
+    if not d011 & 0x10:  # DEN off: border color everywhere
+        return frame
+    ecm, bmm, mcm = d011 & 0x40, d011 & 0x20, d016 & 0x10
+    scr = ((d018 >> 4) & 15) * 0x400
+    content = bytearray(320 * 200)
+    klass = bytearray(320 * 200)
+    if bmm:
+        base0 = (d018 & 8) * 0x400
+        for i in range(1000):
+            s = mem[scr + i]
+            if mcm:
+                t, pats = ctable(bgc[0], s >> 4, s & 15, colram[i] & 15), MC_PAT
+            else:
+                t, pats = ctable(s & 15, 0, s >> 4, 0), HIRES_PAT
+            base = base0 + i * 8
+            o = (i // 40) * 2560 + (i % 40) * 8
+            for r in range(8):
+                p = pats[mem[base + r]]
+                content[o:o + 8] = p.translate(t)
+                klass[o:o + 8] = p
+                o += 320
+    else:
+        chars = ((d018 >> 1) & 7) * 0x800
+        for i in range(1000):
+            code, col = mem[scr + i], colram[i] & 15
+            if ecm:
+                t, pats = ctable(bgc[code >> 6], 0, col, 0), HIRES_PAT
+                code &= 63
+            elif mcm and col & 8:
+                t, pats = ctable(bgc[0], bgc[1], bgc[2], col & 7), MC_PAT
+            else:
+                t, pats = ctable(bgc[0], 0, col, 0), HIRES_PAT
+            base = chars + code * 8
+            o = (i // 40) * 2560 + (i % 40) * 8
+            for r in range(8):
+                p = pats[mem[base + r]]
+                content[o:o + 8] = p.translate(t)
+                klass[o:o + 8] = p
+                o += 320
+    if ecm and (bmm or mcm):  # invalid modes show black
+        content = bytearray(320 * 200)
+
+    # place content with smooth scroll
+    kframe = bytearray(FW * FH)
+    xs, ys = d016 & 7, (d011 & 7) - 3
+    bgrow = bytes([bgc[0]]) * 320
+    for y in range(200):
+        cy = y - ys
+        fo = (OY + y) * FW + OX
+        if 0 <= cy < 200:
+            co = cy * 320
+            frame[fo:fo + 320] = bgrow[:xs] + content[co:co + 320 - xs]
+            kframe[fo:fo + 320] = bytes(xs) + klass[co:co + 320 - xs]
+        else:
+            frame[fo:fo + 320] = bgrow
+
+    # sprites: 7 first so sprite 0 ends up on top
+    en = regs[0x15]
+    if en:
+        msb, yexp, prio, mcs, xexp = regs[0x10], regs[0x17], regs[0x1B], regs[0x1C], regs[0x1D]
+        mc1, mc2 = regs[0x25] & 15, regs[0x26] & 15
+        for n in range(7, -1, -1):
+            if not (en >> n) & 1:
+                continue
+            sx = regs[2 * n] | (((msb >> n) & 1) << 8)
+            if sx >= 0x1F8:  # PAL: these coordinates wrap to the left edge
+                sx -= 0x1F8
+            fx0, fy0 = sx + OX - 24, regs[2 * n + 1] + OY - 51
+            ptr = mem[scr + 0x3F8 + n] * 64
+            col = regs[0x27 + n] & 15
+            colors = (None, mc1, col, mc2)
+            xw = 2 if (xexp >> n) & 1 else 1
+            yh = 2 if (yexp >> n) & 1 else 1
+            behind, ismc = (prio >> n) & 1, (mcs >> n) & 1
+            for line in range(21):
+                a = ptr + line * 3
+                bits = (mem[a] << 16) | (mem[a + 1] << 8) | mem[a + 2]
+                if not bits:
+                    continue
+                for px in range(24):
+                    if ismc:
+                        c = colors[(bits >> (22 - (px & ~1))) & 3]
+                    else:
+                        c = col if (bits >> (23 - px)) & 1 else None
+                    if c is None:
+                        continue
+                    for dy in range(yh):
+                        fy = fy0 + line * yh + dy
+                        if not 0 <= fy < FH:
+                            continue
+                        for dx in range(xw):
+                            fx = fx0 + px * xw + dx
+                            if 0 <= fx < FW:
+                                idx = fy * FW + fx
+                                if not (behind and kframe[idx] >= 2):
+                                    frame[idx] = c
+
+    # border on top (also hides sprites), with 38-column / 24-row narrowing
+    left = OX + (0 if d016 & 8 else 7)
+    right = OX + 320 - (0 if d016 & 8 else 9)
+    top = OY + (0 if d011 & 8 else 4)
+    bottom = OY + 200 - (0 if d011 & 8 else 4)
+    bline = bytes([border]) * FW
+    for y in range(FH):
+        o = y * FW
+        if y < top or y >= bottom:
+            frame[o:o + FW] = bline
+        else:
+            frame[o:o + left] = bline[:left]
+            frame[o + right:o + FW] = bline[:FW - right]
+    return frame
+
+
+class SoftVIC:
+    """Grabs what the VIC sees, with as few HTTP requests as possible (the Ultimate
+    serves one request at a time and closes every connection)."""
+
+    def __init__(self):
+        self.dd00, self.dd00_t = None, 0.0
+        self.sprite_ptrs = None  # from the previous frame; None = read the whole bank
+
+    def grab(self):
+        now = time.monotonic()
+        if self.dd00 is None or now - self.dd00_t > 1.0:
+            self.dd00, self.dd00_t = peek(0xDD00)[0], now
+        bank = 3 - (self.dd00 & 3)
+        # skip $D01E/$D01F: reading the collision registers clears them
+        a = peek(0xD000, 0x1E)
+        b = peek(0xD020, 0xDBE8 - 0xD020)  # VIC $D020-$D02E ... color RAM $D800-$DBE7
+        regs = bytearray(a) + b"\0\0" + b[:15]
+        colram = b[0xD800 - 0xD020:]
+        d011, d018 = regs[0x11], regs[0x18]
+        scr = ((d018 >> 4) & 15) * 0x400
+        if d011 & 0x20:
+            gfx = (d018 & 8) * 0x400
+            regions = [(scr, scr + 1024), (gfx, gfx + 8000)]
+        else:
+            gfx = ((d018 >> 1) & 7) * 0x800
+            regions = [(scr, scr + 1024), (gfx, gfx + 2048)]
+        if self.sprite_ptrs is None:
+            regions = [(0, 0x4000)]
+        else:
+            for n in range(8):
+                if (regs[0x15] >> n) & 1:
+                    p = self.sprite_ptrs[n] * 64
+                    regions.append((p, p + 63))
+        rom = bank in (0, 2)
+        spans = []
+        for lo, hi in regions:  # the VIC sees the char ROM at $1000-$1FFF in banks 0 and 2
+            if rom and 0x1000 <= lo and hi <= 0x2000:
+                continue
+            spans.append((lo, min(hi, 0x4000)))
+        mem = bytearray(0x4000)
+        if spans:
+            lo, hi = min(s[0] for s in spans), max(s[1] for s in spans)
+            mem[lo:hi] = peek(bank * 0x4000 + lo, hi - lo)
+        if rom:
+            cg = chargen()
+            mem[0x1000:0x2000] = cg
+        self.sprite_ptrs = mem[scr + 0x3F8:scr + 0x400]
+        return render_vic(regs, colram, mem)
+
+
+def png_indexed(w, h, pix):
+    """PNG with the C64 palette: 1 byte per pixel, no RGB conversion needed."""
+    raw = b"".join(b"\x00" + pix[y * w:(y + 1) * w] for y in range(h))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 3, 0, 0, 0))
+            + chunk(b"PLTE", b"".join(bytes(c) for c in PALETTE))
+            + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
+
+
+def kitty_png(png, cols, rows):
+    data = base64.standard_b64encode(png)
+    out = []
+    for i in range(0, len(data), 4096):
+        more = 1 if i + 4096 < len(data) else 0
+        head = f"a=T,f=100,i=64,p=1,q=2,c={cols},r={rows},C=1,m={more}" if i == 0 else f"m={more}"
+        out.append(b"\x1b_G" + head.encode() + b";" + data[i:i + 4096] + b"\x1b\\")
+    return b"".join(out)
+
+
+def fit_cells(w, h):
+    tcols, trows, px, py = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+    cw = px / tcols if px else 8
+    ch = py / trows if py else 16
+    scale = min(tcols * cw / w, (trows - 1) * ch / h)
+    return max(1, int(w * scale / cw)), max(1, int(h * scale / ch)), trows
+
+
+def cmd_pshot(args):
+    path = args[0] if args else "c64.png"
+    with open(path, "wb") as f:
+        f.write(png_indexed(FW, FH, SoftVIC().grab()))
+    print(f"{path}: {FW}x{FH}")
+
+
+def cmd_pview(args):
+    """Pixel screen over Wi-Fi via the software VIC; keys go to the C64. Ctrl-] quits."""
+    vic = SoftVIC()
+    vic.grab()  # fail early (e.g. no char ROM) before touching the terminal
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    out = sys.stdout.buffer
+    out.write(b"\x1b[?1049h\x1b[?25l\x1b[2J")
+    out.flush()
+    tty.setraw(fd)
+    pending = []
+    frames, fps_t, fps = 0, time.monotonic(), 0.0
+    try:
+        while True:
+            r, _, _ = select.select([fd], [], [], 0)
+            if r:
+                keys = os.read(fd, 64).decode(errors="ignore")
+                if "\x1d" in keys:
+                    break
+                parse_keys(keys, pending)
+            flush_keys(pending)
+            pix = vic.grab()
+            cols, rows, trows = fit_cells(FW, FH)
+            out.write(b"\x1b[H" + kitty_png(png_indexed(FW, FH, pix), cols, rows))
+            frames += 1
+            now = time.monotonic()
+            if now - fps_t >= 1.0:
+                fps, frames, fps_t = frames / (now - fps_t), 0, now
+            out.write(f"\x1b[{trows};1H\x1b[2m c64 pview  {HOST}  {fps:4.1f} fps  "
+                      f"Esc = RUN/STOP  Ctrl-] quits\x1b[0m\x1b[K".encode())
+            out.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write(b"\x1b_Ga=d,d=I,i=64\x1b\\\x1b[?25h\x1b[?1049l")
+        out.flush()
+
+
 # ---------- other commands ----------
 
 def cmd_peek(args):
@@ -531,6 +826,8 @@ COMMANDS = {
     "type":    (need(1, "type TEXT")(cmd_type), "type TEXT", "type into the keyboard buffer (\\n = RETURN)"),
     "view":    (cmd_view, "view", "live screen in kitty, keys go to the C64 (Ctrl-] quits)"),
     "tview":   (cmd_tview, "tview", "text-mode remote desktop over Wi-Fi (Ctrl-] quits)"),
+    "pview":   (cmd_pview, "pview", "pixel screen over Wi-Fi via a software VIC (Esc = RUN/STOP)"),
+    "pshot":   (cmd_pshot, "pshot [FILE.png]", "screenshot via the software VIC (works over Wi-Fi)"),
     "shot":    (cmd_shot, "shot [FILE.png]", "save a screenshot from the video stream"),
     "config":  (cmd_config, "config [CAT [ITEM [VALUE]]]", "read or set config"),
     "save":    (lambda a: api("PUT", "/configs:save_to_flash"), "save", "save config to flash"),
