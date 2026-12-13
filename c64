@@ -442,14 +442,8 @@ def cmd_view(args):
                 if rows and now - last_draw > 0.03:
                     last_draw = now
                     w, h = vs.width, len(rows)
-                    ws = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
-                    tcols, trows, px, py = ws
-                    cw = px / tcols if px else 8
-                    ch = py / trows if py else 16
-                    scale = min(tcols * cw / w, (trows - 1) * ch / h)
-                    cols = max(1, int(w * scale / cw))
-                    nrows = max(1, int(h * scale / ch))
-                    out.write(b"\x1b[H" + kitty_image(rows_to_rgb(rows), w, h, cols, nrows))
+                    nc, nrows, trows, x0 = fit_cells(w, h)
+                    out.write(f"\x1b[1;{x0}H".encode() + kitty_image(rows_to_rgb(rows), w, h, nc, nrows))
                     out.write(f"\x1b[{trows};1H\x1b[2m c64 view  {HOST}  Ctrl-] quits\x1b[0m".encode())
                     out.flush()
     finally:
@@ -703,11 +697,12 @@ def kitty_png(png, cols, rows):
 
 
 def fit_cells(w, h):
-    tcols, trows, px, py = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+    trows, tcols, px, py = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
     cw = px / tcols if px else 8
     ch = py / trows if py else 16
     scale = min(tcols * cw / w, (trows - 1) * ch / h)
-    return max(1, int(w * scale / cw)), max(1, int(h * scale / ch)), trows
+    cols = max(1, int(w * scale / cw))
+    return cols, max(1, int(h * scale / ch)), trows, (tcols - cols) // 2 + 1
 
 
 def cmd_pshot(args):
@@ -728,6 +723,7 @@ def cmd_pview(args):
     out.flush()
     tty.setraw(fd)
     pending = []
+    last_size = None
     frames, fps_t, fps = 0, time.monotonic(), 0.0
     try:
         while True:
@@ -739,8 +735,12 @@ def cmd_pview(args):
                 parse_keys(keys, pending)
             flush_keys(pending)
             pix = vic.grab()
-            cols, rows, trows = fit_cells(FW, FH)
-            out.write(b"\x1b[H" + kitty_png(png_indexed(FW, FH, pix), cols, rows))
+            size = fit_cells(FW, FH)
+            cols, rows, trows, x0 = size
+            if size != last_size:  # window resized: clear leftovers
+                out.write(b"\x1b[2J")
+                last_size = size
+            out.write(f"\x1b[1;{x0}H".encode() + kitty_png(png_indexed(FW, FH, pix), cols, rows))
             frames += 1
             now = time.monotonic()
             if now - fps_t >= 1.0:
